@@ -39,6 +39,11 @@ namespace HostPlatform
 	// #958: POST a small JSON body, gives up after timeoutMs. True on a 2xx answer
 	bool HttpPostJson(const std::string& url, const std::string& body, std::string& error, uint32 timeoutMs = 5000);
 
+	// #947: installs an msix as an update of the running package (dependencies: framework packages like VCLibs).
+	// Blocks, call it from a worker thread. On success the installer usually closes the app before this returns.
+	// False with the reason (and HRESULT) in error if the platform can't or refused
+	bool InstallPackageUpdate(const fs::path& package, const std::vector<fs::path>& dependencies, std::string& error);
+
 	// memory the app uses and the most it may use (UWP/Xbox: the app's memory budget, 0 if there is no fixed limit)
 	void GetMemoryUsage(uint64& usage, uint64& limit);
 }
