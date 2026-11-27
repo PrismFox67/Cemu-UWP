@@ -23,6 +23,8 @@ add_library(CemuHostFrontend
 	HostStats.h
 	HostSounds.h
 	HostPlatform.h
+	HostOnline.cpp
+	HostOnline.h
 	HostRemote.cpp
 	HostRemote.h
 	thirdparty/qrcodegen.cpp
