@@ -1,7 +1,7 @@
 # Privacy
 
 Cemu-UWP is a free, open-source hobby project. It has no accounts, no ads, no payments and no analytics.
-**The current release does not collect or send any personal data to us.** Test builds with play stats send the anonymous data listed below; it is on by default and you can turn it off in Settings → Privacy. This page lists everything the app
+The app sends no personal data to us. It sends the anonymous play stats listed below; they are on by default and you can turn them off in Settings → Privacy. This page lists everything the app
 does over the network so you can check it.
 
 ## What the app connects to
@@ -15,8 +15,8 @@ does over the network so you can check it.
 These requests are ordinary web downloads: the site you download from sees your IP address, like any website
 visit. We don't run any server that receives data from the app.
 
-## Anonymous play stats (test builds, on by default)
-Anonymous play counts are **on by default** as a condition of downloading these builds. The first time the launcher
+## Anonymous play stats (on by default)
+Anonymous play counts are **on by default** The first time the launcher
 opens on a build that has them, a short notice says so; any button closes it and it is not shown again unless the
 list below changes. Nothing is sent before you have seen that notice.
 
