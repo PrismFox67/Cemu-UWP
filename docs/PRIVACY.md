@@ -16,7 +16,7 @@ These requests are ordinary web downloads: the site you download from sees your 
 visit. We don't run any server that receives data from the app.
 
 ## Anonymous play stats (on by default)
-Anonymous play counts are **on by default** The first time the launcher
+Anonymous play counts are **on by default** as a condition of downloading these builds. The first time the launcher
 opens on a build that has them, a short notice says so; any button closes it and it is not shown again unless the
 list below changes. Nothing is sent before you have seen that notice.
 
