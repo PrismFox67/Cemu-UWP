@@ -122,7 +122,7 @@ jobs:
         path: ./cemu-d3d12-windows-x64.zip
 
     - name: "Publish ci-latest pre-release"
-      if: github.event_name == 'push' && github.ref == 'refs/heads/d3d12-backend'
+      if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/d3d12-backend'
       shell: bash
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
