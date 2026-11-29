@@ -5,12 +5,18 @@ What changed in this fork, newest first, written for players. Every push to `d3d
 entries of this file plus every commit since the previous build, so you can see what's new since you last looked. The
 Xbox package of each build has a higher version (`0.1.<build>.0`), and the launcher says when a newer build is available.
 
+## 2026-11-29
+### Play stats
+- Cemu now shares anonymous play counts (a random ID, the game's title ID, the Cemu version and the console type, every 5 minutes while the launcher or a game is open). A one-time notice at the bottom of the launcher says so; nothing is sent before you've seen it. Turn it off in Settings > Privacy, which also deletes what was sent; if you said No in an earlier test build, it stays off. About shows how many people are online, and the game list shows how many are playing a game now. Details: docs/PRIVACY.md.
+
 ## 2026-11-27
 ### Audio
 - Fixed: no game sound at all on some consoles. If the saved audio device was empty or no longer exists, Cemu now uses the default output instead of playing nothing.
 - Settings > Audio has one 'Audio output' setting: Stereo, Surround (5.1) or Headphones. Headphones lets the console pick the output format; try it if games have no sound on a headset or with spatial sound (launcher music worked, game audio was silent). Your old setting carries over (5.1 -> Surround, otherwise Stereo).
 
 ## 2026-11-26
+### Play stats (test build)
+- The launcher asks once whether to share anonymous play stats (random ID, title ID, Cemu version, console type; see docs/PRIVACY.md). Your answer is kept across updates. Settings > Privacy turns it on/off and has 'Delete my stats and reset ID'; turning it off also deletes what was sent. The game list shows how many people play a game now / this week. Not active until the stats server is set up.
 ### Phone companion (experimental)
 - Settings > 'Phone companion (DanP app)': enter the IP of the phone running DanP's companion app and turn it on. The app then shows your game list with icons and box art, follows the game highlighted on the TV, can move the selection with its arrow keys and can start a game. No video streaming. Off by default and not remembered; the app can't send a password, so anyone on your home network can see the game list while it's on.
 ### Docs
