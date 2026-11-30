@@ -5,6 +5,10 @@ What changed in this fork, newest first, written for players. Every push to `d3d
 entries of this file plus every commit since the previous build, so you can see what's new since you last looked. The
 Xbox package of each build has a higher version (`0.1.<build>.0`), and the launcher says when a newer build is available.
 
+## 2026-11-30
+### Play stats
+- Fixed: the Xbox never sent its play counts or loaded the 'people online' / 'playing now' numbers (only the PC test build did).
+
 ## 2026-11-29
 ### Play stats
 - Cemu now shares anonymous play counts (a random ID, the game's title ID, the Cemu version and the console type, every 5 minutes while the launcher or a game is open). A one-time notice at the bottom of the launcher says so; nothing is sent before you've seen it. Turn it off in Settings > Privacy, which also deletes what was sent; if you said No in an earlier test build, it stays off. About shows how many people are online, and the game list shows how many are playing a game now. Details: docs/PRIVACY.md.
