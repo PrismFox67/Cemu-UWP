@@ -1719,7 +1719,6 @@ bool HostApp::Initialize(const InitOptions& options, std::string& errorOut)
 		else
 			HostStats::SetConsent(std::string(stats) == "yes");
 	}
-	HostStats::Start();
 	// CEMU_HOST_TEST_RESTORE_SAVE=<title id hex>: as if 'Restore last save backup' was used for that game (#925 PC test)
 	{
 		char* value = nullptr;
@@ -1743,6 +1742,8 @@ bool HostApp::Initialize(const InitOptions& options, std::string& errorOut)
 		}
 	}
 #endif
+	// #958: start play stats on every platform (it was inside the desktop-only test block, so the Xbox never sent anything)
+	HostStats::Start();
 
 	if (!_CreateDefaultMLCFiles(ActiveSettings::GetMlcPath()))
 	{
