@@ -3,6 +3,7 @@
 #include <thread>
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/OS/RPL/rpl_symbol_storage.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
@@ -47,7 +48,9 @@ namespace
 			cemuLog_log(LogType::Force, "Freeze watch: no frame for {} ms, GPU thread in '{}', running guest threads IP/LR:{}", stalled, g_gpuThreadPhase.load(), running);
 			// #907: with no guest thread running (Minecraft Save & Exit hang: all threads waiting), list every thread and
 			// what it waits on, at the first such line and at ~10 s, so a tester log names the stuck wait
-			if (running.empty() && (logs == 1 || stalled / 1000 == 10))
+			// #973: also at ~5 s, so the wakeup counters of two dumps tell a deadlock (unchanged) from threads that keep
+			// waking and going back to sleep (polling for something that never completes)
+			if (running.empty() && (logs == 1 || stalled / 1000 == 5 || stalled / 1000 == 10))
 			{
 				for (sint32 i = 0; i < activeThreadCount; i++)
 				{
@@ -60,9 +63,13 @@ namespace
 						const coreinit::OSMutex* m = t->waitingForMutex.GetPtr();
 						mutexInfo = fmt::format(" mutex {:08x} owner {:08x} count {}", t->waitingForMutex.GetMPTR(), m->owner.GetMPTR(), (sint32)m->lockCount);
 					}
-					cemuLog_log(LogType::Force, "Freeze watch thread {:08x} '{:.40}': state {} suspend {} prio {} waitQueue {:08x}{} waitAlarm {:08x} IP/LR {:08x}/{:08x} wakeups {}",
+					// #973: name of the OS function the thread waits in (OSWaitEvent, OSWaitCond, OSReceiveMessage...)
+					std::string waitFunc;
+					if (RPLStoredSymbol* sym = rplSymbolStorage_getByClosestAddress(t->context.srr0); sym && sym->symbolName)
+						waitFunc = fmt::format(" in {}", (const char*)sym->symbolName);
+					cemuLog_log(LogType::Force, "Freeze watch thread {:08x} '{:.40}': state {} suspend {} prio {} waitQueue {:08x}{} waitAlarm {:08x} IP/LR {:08x}/{:08x}{} wakeups {}",
 						addr, name, (uint32)(uint8)t->state.value(), (sint32)t->suspendCounter, (sint32)t->effectivePriority,
-						t->currentWaitQueue.GetMPTR(), mutexInfo, t->waitAlarm.GetMPTR(), t->context.srr0, _swapEndianU32(t->context.lr), (uint64)t->wakeUpCount);
+						t->currentWaitQueue.GetMPTR(), mutexInfo, t->waitAlarm.GetMPTR(), t->context.srr0, _swapEndianU32(t->context.lr), waitFunc, (uint64)t->wakeUpCount);
 				}
 			}
 		}
