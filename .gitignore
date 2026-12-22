@@ -56,3 +56,13 @@ bin/graphicPacks/*
 .DS_Store
 build-uwp-local/
 build-uwp-local.log
+
+# local build logs and what the host and UWP builds write to bin
+build-*.log
+danp-pr-*.log
+bin/user/
+bin/*.pdb
+bin/*.manifest
+bin/AppxManifest.xml
+bin/*.appxrecipe
+bin/resources.pri

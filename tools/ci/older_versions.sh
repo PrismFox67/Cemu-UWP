@@ -14,7 +14,9 @@ if [ $# -ge 2 ]; then
   label="$2 ($(date -u +%m/%d/%Y), ${GITHUB_SHA::7})"
   gh release view "$tag" -R "$repo" >/dev/null 2>&1 ||
     gh release create "$tag" -R "$repo" --prerelease --latest=false --title "Older versions" --notes "Older Xbox builds"
-  for i in 1 2 3 4; do gh release upload "$tag" "$name#$label" -R "$repo" --clobber && break; sleep 20; done
+  uploaded=0
+  for i in 1 2 3 4; do gh release upload "$tag" "$name#$label" -R "$repo" --clobber && uploaded=1 && break; sleep 20; done
+  [ "$uploaded" = 1 ] || { echo "uploading $name to $tag failed" >&2; exit 1; }
 fi
 
 notes=$(mktemp)

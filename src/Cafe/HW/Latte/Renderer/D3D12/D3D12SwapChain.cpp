@@ -106,6 +106,7 @@ void D3D12SwapChain::Resize(uint32 width, uint32 height)
 	if (FAILED(hr))
 	{
 		cemuLog_log(LogType::Force, "D3D12: ResizeBuffers failed: {}", D3D12_HResultToString(hr));
+		CreateBufferViews(); // the old buffers are still there, keep drawing into them
 		return;
 	}
 	m_width = width;

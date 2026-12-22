@@ -46,11 +46,17 @@ namespace
 		return ActiveSettings::GetUserDataPath("graphicPacks/downloadedGraphicPacks");
 	}
 
-	// empties downloadedGraphicPacks (deleting the folder itself and recreating it right away fails at times on Windows)
-	void _ClearDownloadFolder()
+	// new packs are extracted here first and only replace the old ones once all are written. Outside graphicPacks, so a
+	// leftover is never loaded
+	fs::path _StagingFolder()
+	{
+		return _DownloadFolder().parent_path().parent_path() / "graphicPacks_new";
+	}
+
+	// empties a folder (deleting the folder itself and recreating it right away fails at times on Windows)
+	void _ClearFolder(const fs::path& path)
 	{
 		std::error_code ec;
-		const fs::path path = _DownloadFolder();
 		for (fs::directory_iterator it(path, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
 			fs::remove_all(it->path(), ec);
 		fs::create_directories(path, ec);
@@ -75,18 +81,21 @@ namespace
 			zip_error_fini(&zerr);
 			return false;
 		}
-		_ClearDownloadFolder();
-		const fs::path base = _DownloadFolder();
+		const fs::path base = _StagingFolder();
+		_ClearFolder(base);
 		const zip_int64_t count = zip_get_num_entries(za, 0);
 		std::vector<uint8> buffer;
-		sint32 written = 0;
+		sint32 written = 0, failed = 0;
 		for (zip_int64_t i = 0; i < count; i++)
 		{
 			_SetProgress((float)i / (float)std::max<zip_int64_t>(1, count));
 			zip_stat_t sb;
 			zip_stat_init(&sb);
 			if (zip_stat_index(za, i, 0, &sb) != 0 || !sb.name || sb.name[0] == '\0')
+			{
+				failed++;
 				continue;
+			}
 			const std::string_view name(sb.name);
 			if (name.find("..") != std::string_view::npos || name.front() == '/' || name.front() == '\\' || name.find(':') != std::string_view::npos)
 				continue; // don't write outside the folder
@@ -101,24 +110,51 @@ namespace
 				continue;
 			zip_file_t* file = zip_fopen_index(za, i, 0);
 			if (!file)
+			{
+				failed++;
 				continue;
+			}
 			buffer.resize((size_t)sb.size);
 			const bool ok = zip_fread(file, buffer.data(), sb.size) == (zip_int64_t)sb.size;
 			zip_fclose(file);
 			if (!ok)
+			{
+				failed++;
 				continue;
+			}
 			fs::create_directories(path.parent_path(), ec);
 			std::ofstream out(path, std::ios::binary | std::ios::trunc);
-			if (out.write((const char*)buffer.data(), buffer.size()))
+			out.write((const char*)buffer.data(), buffer.size());
+			out.close();
+			if (out)
 				written++;
+			else
+				failed++;
 		}
 		zip_discard(za);
 		zip_error_fini(&zerr);
-		if (written == 0)
+		std::error_code ec;
+		if (written == 0 || failed != 0)
 		{
-			error = "the archive contained no files";
+			error = written == 0 && failed == 0 ? std::string("the archive contained no files") : fmt::format("{} files couldn't be written (storage full?)", failed);
+			cemuLog_log(LogType::Force, "Graphic packs: {} files extracted, {} failed, keeping the installed packs", written, failed);
+			fs::remove_all(base, ec);
 			return false;
 		}
+		// swap the new packs in. version.txt was removed with the old ones: if this stops halfway, the next check installs again
+		const fs::path target = _DownloadFolder();
+		_ClearFolder(target);
+		for (fs::directory_iterator it(base, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+		{
+			std::error_code moveEc;
+			fs::rename(it->path(), target / it->path().filename(), moveEc);
+			if (moveEc)
+			{
+				error = fmt::format("moving {} into place failed ({})", _pathToUtf8(it->path().filename()), moveEc.message());
+				return false;
+			}
+		}
+		fs::remove_all(base, ec);
 		return true;
 	}
 
@@ -194,7 +230,18 @@ void HostGraphicPacks::StartUpdate()
 	bool expected = false;
 	if (!s_busy.compare_exchange_strong(expected, true))
 		return;
-	std::thread(_UpdateThread).detach();
+	std::thread([]() {
+		try
+		{
+			_UpdateThread();
+		}
+		catch (const std::exception& ex)
+		{
+			cemuLog_log(LogType::Force, "Graphic pack update failed: {}", ex.what());
+			_SetStatus(State::Failed, fmt::format("Could not install the graphic packs: {}", ex.what()));
+			s_busy = false;
+		}
+	}).detach();
 }
 
 HostGraphicPacks::Status HostGraphicPacks::GetStatus()

@@ -398,6 +398,7 @@ public:
 
 	bool Save(const std::wstring& filename)
 	{
+		std::scoped_lock saveLock(m_saveMutex); // called from several threads (UI, phone remote, background tasks)
 		std::wstring tmp_name = fmt::format(L"{}_{}.tmp", filename,rand() % 1000);
 		std::error_code err;
 		fs::create_directories(fs::path(filename).parent_path(), err);
@@ -430,21 +431,27 @@ public:
 			save(parentParser);
 
 		const tinyxml2::XMLError error = doc.SaveFile(file);
-		const bool success = error == tinyxml2::XML_SUCCESS;
-		if(error != 0)
-			cemuLog_logDebug(LogType::Force, "XMLConfig::Save > SaveFile {}", error);
-
-		fflush(file);
-		fclose(file);
+		// tinyxml2 doesn't report write errors (e.g. storage full). Never replace the good file with an incomplete one
+		bool success = error == tinyxml2::XML_SUCCESS;
+		success = fflush(file) == 0 && success;
+		success = ferror(file) == 0 && success;
+		success = fclose(file) == 0 && success;
+		if (!success)
+		{
+			cemuLog_log(LogType::Force, "Unable to write settings file {}, keeping the previous one", _pathToUtf8(fs::path(filename)));
+			fs::remove(tmp_name, err);
+			return false;
+		}
 
 		fs::rename(tmp_name, filename, err);
 		if(err)
 		{
 			cemuLog_log(LogType::Force, "Unable to save settings to file: {}", err.message().c_str());
 			fs::remove(tmp_name, err);
+			return false;
 		}
 
-		return success;
+		return true;
 	}
 
 	[[nodiscard]] const std::wstring& GetFilename() const { return m_filename; }
@@ -462,6 +469,7 @@ public:
 	T& m_instance;
 	std::wstring m_filename;
 	std::mutex m_mutex;
+	std::mutex m_saveMutex;
 };
 
 template<typename T>

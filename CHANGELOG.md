@@ -5,6 +5,26 @@ What changed in this fork, newest first, written for players. Every push to `d3d
 entries of this file plus every commit since the previous build, so you can see what's new since you last looked. The
 Xbox package of each build has a higher version (`0.1.<build>.0`), and the launcher says when a newer build is available.
 
+## 2026-12-21
+A round of fixes from a full review of the code.
+### Saves and settings
+- Restoring or importing a save keeps your current save until the new one is completely in place, and puts it back if something goes wrong. An empty backup is refused.
+- Moving the save folder or the data folder checks every file it copies; an unplugged drive can no longer leave half a file behind.
+- Settings are only replaced once the new file is fully written, and a copy of the last good settings is kept. If settings.xml is damaged, Cemu uses that copy and tells you.
+- A graphic pack update that fails keeps the packs you had. A game can't be started while saves are being copied or packs or titles installed.
+### Graphics
+- New shaders: a pipeline the driver needs long for can't stall every draw that uses it any more, and an object waiting for one no longer shows for a single frame and then disappears.
+- After a graphics driver reset the launcher recovers by itself, and the next start says what happened.
+- Less log writing and fewer waits for the GPU: the Magnesis and visibility diagnostics are off unless a file named diagnostics.txt is in Cemu's folder.
+### Launcher
+- Box art uses much less memory and is released while a game runs.
+- Changing a player's controller or loading a profile keeps the stick deadzones, range and motion server.
+- B only closes the open list or text field instead of also leaving the tab.
+- Slow or dead internet connections no longer hold up starting a game.
+- cemu: links work while Cemu is already open.
+- The phone remote and the companion server survive bad connections and the console's sleep mode.
+- Translation files with wrong placeholders are ignored instead of crashing.
+
 ## 2026-11-30
 ### Play stats
 - Fixed: the Xbox never sent its play counts or loaded the 'people online' / 'playing now' numbers (only the PC test build did).

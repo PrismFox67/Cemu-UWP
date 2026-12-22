@@ -22,7 +22,9 @@ env:
 
 concurrency:
   group: windows-d3d12-${{ github.ref }}
-  cancel-in-progress: true
+  # a newer push stops older test branch builds. d3d12-backend builds finish, stopping one could leave ci-latest half
+  # updated; only the newest waiting one runs next
+  cancel-in-progress: ${{ github.ref != 'refs/heads/d3d12-backend' }}
 
 jobs:
   build-windows-d3d12:
@@ -113,33 +115,17 @@ jobs:
         # dxcompiler/dxil are only needed for the optional DXC shader path (CEMU_D3D12_SHADER_COMPILER=dxc)
         SDKBIN=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/10."*/x64 | sort -V | tail -n 1)
         cp "$SDKBIN/dxcompiler.dll" "$SDKBIN/dxil.dll" bin/ || true
-        cd bin && 7z a -tzip ../cemu-d3d12-windows-x64.zip . > /dev/null
+        (cd bin && 7z a -tzip ../cemu-d3d12-windows-x64.zip . > /dev/null)
+        # the first person pack on its own, for other Cemu builds (rebuilt every time so it can't go stale)
+        cd bin/bundledGraphicPacks && 7z a -tzip ../../MK8_FirstPerson.zip MK8_FirstPerson > /dev/null
 
     - name: "Upload artifact"
       uses: actions/upload-artifact@v6
       with:
         name: cemu-d3d12-windows-x64
-        path: ./cemu-d3d12-windows-x64.zip
-
-    - name: "Publish ci-latest pre-release"
-      if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/d3d12-backend'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        # the other jobs upload their packages to the same pre-release, so it is updated instead of recreated
-        gh release view ci-latest >/dev/null 2>&1 || gh release create ci-latest --prerelease --title "CI builds" \
-          --notes "Automatic builds of the D3D12 / UWP fork (Windows with wxWidgets, Win32 test build of the Xbox frontend, UWP package). Not official Cemu releases."
-        bash tools/ci/keep_download_count.sh cemu-d3d12-windows-x64.zip || true   # GitHub resets the count on replace
-        gh release upload ci-latest cemu-d3d12-windows-x64.zip --clobber
-        # the first person pack on its own, for other Cemu builds (rebuilt every time so it can't go stale)
-        (cd bin/bundledGraphicPacks && 7z a -tzip ../../MK8_FirstPerson.zip MK8_FirstPerson > /dev/null)
-        bash tools/ci/keep_download_count.sh MK8_FirstPerson.zip || true   # GitHub resets the count on replace
-        gh release upload ci-latest MK8_FirstPerson.zip --clobber
-        # the title names the commit the files were built from (testers read it to tell builds apart)
-        gh release edit ci-latest --title "CI build (d3d12-backend @ ${GITHUB_SHA::7})"
-        # what's new since the previous build: the newest CHANGELOG.md sections + the commits in between
-        bash tools/ci/release_notes.sh || true
+        path: |
+          ./cemu-d3d12-windows-x64.zip
+          ./MK8_FirstPerson.zip
 
   # wxWidgets-free ImGui frontend (the Xbox UI) as a Win32 executable, for testing it on a PC
   build-windows-host:
@@ -221,31 +207,21 @@ jobs:
 
     - name: "Package"
       shell: bash
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         mkdir -p pkg
         cp bin/Cemu_Host_release.exe pkg/Cemu_Host.exe
         cp -r bin/resources bin/gameProfiles bin/bundledGraphicPacks pkg/
         cd pkg && 7z a -tzip ../cemu-host-win32-x64.zip . > /dev/null && cd ..
-        # test branches (uwp/**) only produce artifacts, the pre-release is the main branch's
-        if [ "$GITHUB_REF" = "refs/heads/d3d12-backend" ]; then
-          gh release view ci-latest >/dev/null 2>&1 || gh release create ci-latest --prerelease --title "CI builds" --notes "Automatic builds of the D3D12 / UWP fork. Not official Cemu releases." || true
-          bash tools/ci/keep_download_count.sh cemu-host-win32-x64.zip || true   # GitHub resets the count on replace
-          gh release upload ci-latest cemu-host-win32-x64.zip --clobber
-          # debug symbols for stack traces of hangs and crashes, kept out of the main zip because of their size
-          if [ -f bin/Cemu_Host_release.pdb ]; then
-            (cd bin && 7z a -tzip ../cemu-host-win32-x64-pdb.zip Cemu_Host_release.pdb > /dev/null)
-            bash tools/ci/keep_download_count.sh cemu-host-win32-x64-pdb.zip || true   # GitHub resets the count on replace
-            gh release upload ci-latest cemu-host-win32-x64-pdb.zip --clobber
-          fi
+        # debug symbols for stack traces of hangs and crashes, kept out of the main zip because of their size
+        if [ -f bin/Cemu_Host_release.pdb ]; then
+          cd bin && 7z a -tzip ../cemu-host-win32-x64-pdb.zip Cemu_Host_release.pdb > /dev/null
         fi
 
     - name: "Upload artifact"
       uses: actions/upload-artifact@v6
       with:
         name: cemu-host-win32-x64
-        path: ./cemu-host-win32-x64.zip
+        path: ./cemu-host-win32-x64*.zip
 
   # UWP package for Xbox (Dev Mode) and Windows
   build-uwp:
@@ -354,8 +330,6 @@ jobs:
 
     - name: "Collect package"
       shell: bash
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         # keep Visual Studio's layout: Install.ps1 expects the dependencies in Dependencies/<arch>/
         PKGDIR=$(dirname "$(find AppPackages -name '*.msix' | head -n 1)")
@@ -364,16 +338,53 @@ jobs:
         rm -rf uwp-package/Dependencies/ARM uwp-package/Dependencies/ARM64 uwp-package/Dependencies/x86 uwp-package/TelemetryDependencies
         find uwp-package -type f | sort
         cd uwp-package && 7z a -tzip ../cemu-uwp-x64.zip . > /dev/null && cd ..
-        if [ "$GITHUB_REF" = "refs/heads/d3d12-backend" ]; then
-          gh release view ci-latest >/dev/null 2>&1 || gh release create ci-latest --prerelease --title "CI builds" --notes "Automatic builds of the D3D12 / UWP fork. Not official Cemu releases." || true
-          bash tools/ci/keep_download_count.sh cemu-uwp-x64.zip || true   # GitHub resets the count on replace
-          gh release upload ci-latest cemu-uwp-x64.zip --clobber
-          bash tools/ci/keep_download_count.sh --json || true   # totals.json for the README badge + release notes line
-          bash tools/ci/older_versions.sh cemu-uwp-x64.zip "0.1.${{ github.run_number }}" || true   # permanent copy, see the script
+        # debug symbols of the Xbox app, to read the addresses in testers' crash logs
+        if [ -f bin/Cemu.pdb ]; then
+          (cd bin && 7z a -tzip ../cemu-uwp-x64-pdb.zip Cemu.pdb > /dev/null)
         fi
 
     - name: "Upload artifact"
       uses: actions/upload-artifact@v6
       with:
         name: cemu-uwp-x64
-        path: ./cemu-uwp-x64.zip
+        path: ./cemu-uwp-x64*.zip
+
+  # Puts the files on the ci-latest pre-release. Runs only when all three builds worked, so the release never mixes files
+  # from different commits. Test branches (uwp/**) only make artifacts
+  publish:
+    needs: [build-windows-d3d12, build-windows-host, build-uwp]
+    if: github.ref == 'refs/heads/d3d12-backend'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+    - name: "Checkout repo"
+      uses: actions/checkout@v6
+
+    - name: "Download the packages"
+      uses: actions/download-artifact@v7
+      with:
+        path: packages
+        merge-multiple: true
+
+    - name: "Publish ci-latest pre-release"
+      shell: bash
+      run: |
+        ls -l packages
+        for f in cemu-uwp-x64.zip cemu-d3d12-windows-x64.zip cemu-host-win32-x64.zip MK8_FirstPerson.zip; do
+          [ -f "packages/$f" ] || { echo "::error::$f is missing"; exit 1; }
+        done
+        gh release view ci-latest >/dev/null 2>&1 || gh release create ci-latest --prerelease --title "CI builds" \
+          --notes "Automatic builds of the D3D12 / UWP fork. Not official Cemu releases."
+        for path in packages/*.zip; do
+          bash tools/ci/keep_download_count.sh "$(basename "$path")" || true   # GitHub resets the count on replace
+          uploaded=0
+          for i in 1 2 3 4; do gh release upload ci-latest "$path" --clobber && uploaded=1 && break; sleep 20; done
+          [ "$uploaded" = 1 ] || { echo "::error::uploading $path failed"; exit 1; }
+        done
+        # the title names the commit the files were built from (testers read it to tell builds apart)
+        gh release edit ci-latest --title "CI build (d3d12-backend @ ${GITHUB_SHA::7})"
+        # what's new since the previous build: the newest CHANGELOG.md sections + the commits in between
+        bash tools/ci/release_notes.sh || true
+        bash tools/ci/keep_download_count.sh --json || true   # totals.json for the README badge + release notes line
+        bash tools/ci/older_versions.sh packages/cemu-uwp-x64.zip "0.1.${{ github.run_number }}"   # permanent copy, see the script

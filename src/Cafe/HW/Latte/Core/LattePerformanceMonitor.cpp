@@ -25,17 +25,20 @@ namespace
 		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
+	std::atomic<uint32> s_freezeLogs{ 0 }; // at most 60 lines per title
+
 	void FreezeWatchThread()
 	{
-		uint32 logs = 0;
-		while (logs < 60)
+		while (true)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 			const sint64 last = s_lastFrameMs.load();
 			const sint64 stalled = FreezeWatchNowMs() - last;
+			if (s_freezeLogs >= 60)
+				continue;
 			if (stalled < 1000 || stalled > 15000 || !CafeSystem::IsTitleRunning()) // guest memory goes away when the title stops
 				continue;
-			logs++;
+			const uint32 logs = ++s_freezeLogs;
 			std::string running;
 			for (sint32 i = 0; i < activeThreadCount; i++)
 			{
@@ -109,6 +112,7 @@ sint64 LattePerformanceMonitor_msSinceLastFrame()
 void LattePerformanceMonitor_titleStarted()
 {
 	s_lastFrameMs = 0;
+	s_freezeLogs = 0;
 }
 
 void LattePerformanceMonitor_frameEnd()

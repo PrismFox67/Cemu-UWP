@@ -1,4 +1,5 @@
 #include "gui/host/HostCompanion.h"
+#include "gui/host/HostHttp.h"
 #include "gui/host/HostIcons.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/CafeSystem.h"
@@ -479,13 +480,9 @@ namespace HostCompanion
 		const DWORD timeoutMs = 3000;
 		setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
 		setsockopt(socket.native_handle(), SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
-		asio::streambuf buf;
-		asio::read_until(socket, buf, "\r\n\r\n", ec);
-		if (ec || buf.size() > 16384)
-			return;
-		std::istream in(&buf);
 		std::string method, target;
-		in >> method >> target;
+		if (!HostHttp::ReadRequest(socket, method, target))
+			return;
 		std::string contentType, body;
 		const int status = method == "GET" ? HandleHttp(target, contentType, body) : 404;
 		const std::string head = fmt::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -502,8 +499,25 @@ namespace HostCompanion
 	{
 		s_acceptor->async_accept([](boost::system::error_code ec, tcp::socket socket) {
 			if (ec)
+			{
+				if (ec == asio::error::operation_aborted)
+					return; // stopped
+				static int s_logged = 0;
+				if (s_logged < 5)
+					s_logged++, cemuLog_log(LogType::Force, "Companion: accept failed: {}, trying again", ec.message());
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+				HostHttp::Reopen(*s_acceptor, kHttpPort);
+				_Accept();
 				return;
-			_Serve(socket);
+			}
+			try
+			{
+				_Serve(socket);
+			}
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "Companion: request failed: {}", ex.what());
+			}
 			_Accept();
 		});
 	}

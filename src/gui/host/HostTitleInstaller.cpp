@@ -310,7 +310,10 @@ void RecoverPreviousTransaction(const InstallPlan& plan, const fs::path& backupP
 		return;
 	}
 
-	if (!ValidateInstalledTitle(plan.targetPath, plan))
+	// the target is only ever a complete, validated copy (it's renamed into place), but it can be another version than the
+	// one being installed now
+	TitleInfo installed(plan.targetPath);
+	if (!installed.IsValid() || !installed.HasValidXmlInfo() || installed.GetAppTitleId() != plan.titleId)
 	{
 		throw std::runtime_error(fmt::format(
 			"An unfinished installation left both '{}' and '{}'. Neither was removed so the existing content can be recovered safely.",

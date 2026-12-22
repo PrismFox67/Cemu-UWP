@@ -342,6 +342,16 @@ HostControllers::PlayerInfo HostControllers::GetPlayer(int player)
 	return info;
 }
 
+static std::shared_ptr<DSUController> _GetDSU(const EmulatedControllerPtr& emulated)
+{
+	for (const auto& c : emulated->get_controllers())
+	{
+		if (c->api() == InputAPI::DSUClient)
+			return std::static_pointer_cast<DSUController>(c);
+	}
+	return {};
+}
+
 void HostControllers::SetPlayer(int player, Kind kind, int pad)
 {
 	if (player < 0 || player >= kPlayerCount)
@@ -369,6 +379,15 @@ void HostControllers::SetPlayer(int player, Kind kind, int pad)
 					customMapping.emplace_back(button.id, _GetMappedXboxButton(emulated, oldXInput, button.id));
 			}
 		}
+		// the stick deadzones, range and rumble strength and the motion server belong to the player, not to the controller
+		std::optional<ControllerBase::Settings> oldSettings;
+		std::shared_ptr<DSUController> motionServer;
+		if (emulated)
+		{
+			if (const auto oldXInput = _GetXInput(emulated))
+				oldSettings = oldXInput->get_settings();
+			motionServer = _GetDSU(emulated);
+		}
 		if (!emulated || emulated->type() != _ToEmulatedType(kind))
 			emulated = input.set_controller(player, _ToEmulatedType(kind));
 		if (!emulated)
@@ -380,6 +399,8 @@ void HostControllers::SetPlayer(int player, Kind kind, int pad)
 		if (pad >= 0 && pad < HostGamepad::kMaxPads)
 		{
 			auto xinput = std::make_shared<XInputController>((uint32)pad);
+			if (oldSettings)
+				xinput->set_settings(*oldSettings);
 			emulated->add_controller(xinput);
 			emulated->set_default_mapping(xinput);
 			_UseLabelLayout(emulated, xinput);
@@ -393,6 +414,8 @@ void HostControllers::SetPlayer(int player, Kind kind, int pad)
 		}
 		if (player == 0 && kind == Kind::GamePad && _WantsKeyboard(pad))
 			_AddKeyboard(emulated);
+		if (motionServer)
+			emulated->add_controller(motionServer);
 		input.save(player);
 	}
 	catch (const std::exception& ex)
@@ -514,16 +537,6 @@ void HostControllers::UseNintendoLayout(int player)
 	cemuLog_log(LogType::Force, "Host: player {} uses the Nintendo button layout", player + 1);
 }
 
-static std::shared_ptr<DSUController> _GetDSU(const EmulatedControllerPtr& emulated)
-{
-	for (const auto& c : emulated->get_controllers())
-	{
-		if (c->api() == InputAPI::DSUClient)
-			return std::static_pointer_cast<DSUController>(c);
-	}
-	return {};
-}
-
 std::string HostControllers::GetMotionServer(int player)
 {
 	const auto emulated = InputManager::instance().get_controller(player);
@@ -568,15 +581,27 @@ static std::string _ProfileName(int slot)
 	return fmt::format("Xbox profile {}", slot + 1);
 }
 
+// the controller tab asks several times per frame, the file is looked up once and after each save
+static std::array<std::optional<bool>, HostControllers::kProfileSlots> s_hasProfile;
+
 bool HostControllers::HasProfile(int slot)
 {
-	std::error_code ec;
-	return fs::exists(ActiveSettings::GetConfigPath("controllerProfiles/{}.xml", _ProfileName(slot)), ec);
+	if (slot < 0 || slot >= kProfileSlots)
+		return false;
+	if (!s_hasProfile[slot])
+	{
+		std::error_code ec;
+		s_hasProfile[slot] = fs::exists(ActiveSettings::GetConfigPath("controllerProfiles/{}.xml", _ProfileName(slot)), ec);
+	}
+	return *s_hasProfile[slot];
 }
 
 void HostControllers::SaveProfile(int player, int slot)
 {
-	if (InputManager::instance().save(player, _ProfileName(slot)))
+	const bool saved = InputManager::instance().save(player, _ProfileName(slot));
+	if (slot >= 0 && slot < kProfileSlots)
+		s_hasProfile[slot].reset();
+	if (saved)
 		cemuLog_log(LogType::Force, "Host: player {} saved to {}", player + 1, _ProfileName(slot));
 }
 
@@ -584,6 +609,8 @@ bool HostControllers::LoadProfile(int player, int slot)
 {
 	const PlayerInfo before = GetPlayer(player);
 	auto& input = InputManager::instance();
+	const auto old = input.get_controller(player);
+	const auto motionServer = old ? _GetDSU(old) : nullptr;
 	if (!input.load(player, _ProfileName(slot)))
 	{
 		cemuLog_log(LogType::Force, "Host: couldn't load {} for player {}", _ProfileName(slot), player + 1);
@@ -599,6 +626,9 @@ bool HostControllers::LoadProfile(int player, int slot)
 		SetDeadzone(player, 1, deadzoneRight);
 		SetStickRange(player, range);
 	}
+	// a profile saved without a motion server keeps the player's current one
+	if (const auto loaded = input.get_controller(player); loaded && motionServer && !_GetDSU(loaded))
+		loaded->add_controller(motionServer);
 	input.save(player);
 	cemuLog_log(LogType::Force, "Host: player {} loaded {}", player + 1, _ProfileName(slot));
 	return true;

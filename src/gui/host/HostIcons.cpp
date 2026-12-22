@@ -20,6 +20,7 @@ namespace
 	std::unordered_map<TitleId, std::unique_ptr<HostIcons::Icon>> s_covers;
 	std::unordered_set<TitleId> s_coverAttempted;
 	std::vector<TitleId> s_coverQueue; // fetched after all icons, downloads are slow
+	std::vector<TitleId> s_dropped; // to request again in ReloadCovers
 	uint64 s_nextCoverKey = 0xB0C0000000000000ull; // texture keys that are no title ID
 	std::thread s_worker;
 	std::atomic_bool s_stop = false;
@@ -207,7 +208,7 @@ namespace
 				std::vector<uint8> data;
 				std::string error;
 				const std::string url = fmt::format("https://art.gametdb.com/wiiu/{}/{}/{}.jpg", size, region, id);
-				if (!HostPlatform::HttpGet(url, data, error))
+				if (!HostPlatform::HttpGet(url, data, error, {}, &s_stop))
 				{
 					// 404 = no scan in this region, anything else (offline) won't get better with more requests
 					if (error.find("404") == std::string::npos)
@@ -221,7 +222,8 @@ namespace
 					continue;
 				std::error_code ec;
 				fs::create_directories(path.parent_path(), ec);
-				const fs::path temp = path.string() + ".part";
+				fs::path temp = path; // not path.string(), that throws for characters outside the ANSI code page
+				temp += ".part";
 				{
 					std::ofstream file(temp, std::ios::binary | std::ios::trunc);
 					file.write((const char*)data.data(), (std::streamsize)data.size());
@@ -252,6 +254,30 @@ namespace
 		return cover;
 	}
 
+	void _LoadOne(TitleId titleId, bool cover)
+	{
+		if (cover)
+		{
+			auto image = _LoadCover(titleId);
+			std::unique_lock _l(s_mutex);
+			if (image)
+			{
+				image->textureKey = s_nextCoverKey++;
+				s_covers[titleId] = std::move(image);
+			}
+			else if (s_stop)
+				s_dropped.emplace_back(titleId); // interrupted by a game start
+			return;
+		}
+		auto icon = _LoadIcon(titleId);
+		std::unique_lock _l(s_mutex);
+		if (icon)
+		{
+			icon->textureKey = titleId;
+			s_icons[titleId] = std::move(icon);
+		}
+	}
+
 	void _Worker()
 	{
 		while (!s_stop)
@@ -277,23 +303,13 @@ namespace
 					return;
 				}
 			}
-			if (cover)
+			try
 			{
-				auto image = _LoadCover(titleId);
-				std::unique_lock _l(s_mutex);
-				if (image)
-				{
-					image->textureKey = s_nextCoverKey++;
-					s_covers[titleId] = std::move(image);
-				}
-				continue;
+				_LoadOne(titleId, cover);
 			}
-			auto icon = _LoadIcon(titleId);
-			std::unique_lock _l(s_mutex);
-			if (icon)
+			catch (const std::exception& ex)
 			{
-				icon->textureKey = titleId;
-				s_icons[titleId] = std::move(icon);
+				cemuLog_log(LogType::Force, "Host: loading the {} of {:016x} failed: {}", cover ? "box art" : "icon", titleId, ex.what());
 			}
 		}
 		std::unique_lock _l(s_mutex);
@@ -342,6 +358,35 @@ const HostIcons::Icon* HostIcons::GetCover(TitleId titleId)
 	return it != s_covers.end() ? it->second.get() : nullptr;
 }
 
+void HostIcons::ReleaseCoverPixels(TitleId titleId)
+{
+	std::unique_lock _l(s_mutex);
+	if (const auto it = s_covers.find(titleId); it != s_covers.end())
+		std::vector<uint8>().swap(it->second->rgba);
+}
+
+void HostIcons::DropCovers()
+{
+	std::unique_lock _l(s_mutex);
+	for (const auto& [titleId, cover] : s_covers)
+		s_dropped.emplace_back(titleId);
+	s_covers.clear();
+}
+
+void HostIcons::ReloadCovers()
+{
+	std::vector<TitleId> titleIds;
+	{
+		std::unique_lock _l(s_mutex);
+		titleIds = std::move(s_dropped);
+		s_dropped.clear();
+		for (TitleId titleId : titleIds)
+			s_coverAttempted.erase(titleId);
+	}
+	if (!titleIds.empty())
+		Request(titleIds);
+}
+
 void HostIcons::RefreshCovers()
 {
 	Stop();
@@ -361,10 +406,16 @@ void HostIcons::Stop()
 	std::unique_lock _l(s_mutex);
 	// what wasn't loaded is tried again next time the list is shown
 	for (TitleId titleId : s_queue)
+	{
 		s_attempted.erase(titleId);
+		s_dropped.emplace_back(titleId);
+	}
 	s_queue.clear();
 	for (TitleId titleId : s_coverQueue)
+	{
 		s_coverAttempted.erase(titleId);
+		s_dropped.emplace_back(titleId);
+	}
 	s_coverQueue.clear();
 	s_running = false;
 }

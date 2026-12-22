@@ -38,6 +38,7 @@ if (-not (Test-Path $pfx)) {
 # package version (CI stamps the run number; local builds use a high number so they update over CI builds)
 $manifest = "$repo\src\gui\host\uwp\Package.appxmanifest"
 $orig = Get-Content $manifest -Raw
+$origBytes = [IO.File]::ReadAllBytes($manifest)
 try {
 	(($orig -replace 'Version="0\.1\.\d+\.0"', "Version=`"$Version`"")) | Set-Content $manifest -NoNewline -Encoding utf8
 	if (-not (Test-Path "$repo\build-uwp-local\CemuBin.sln") -and -not (Test-Path "$repo\build-uwp-local\Cemu.sln")) {
@@ -57,5 +58,5 @@ try {
 		Step 'build and package (retry)' $build
 	}
 }
-finally { git -C $repo checkout -- src/gui/host/uwp/Package.appxmanifest } # never leave the stamped version for a commit
+finally { [IO.File]::WriteAllBytes($manifest, $origBytes) } # never leave the stamped version for a commit, keep uncommitted edits
 Get-ChildItem "$repo\build-uwp-local\AppPackages" -Recurse -Filter *.msix | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { Log "package: $($_.FullName)" }

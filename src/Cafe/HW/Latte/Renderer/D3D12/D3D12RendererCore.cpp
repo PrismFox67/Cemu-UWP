@@ -948,7 +948,7 @@ void D3D12Renderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 
 	}
 
 	// #449 D1: BOTW's Magnesis pick passes, at most once per second
-	if (pixelShader && (pixelShader->baseHash == 0x3220798430eaf1bbull || pixelShader->baseHash == 0x5c9f8f3853f91d4cull || pixelShader->baseHash == 0x2f2f452e073acb05ull))
+	if (ActiveSettings::DiagnosticsEnabled() && pixelShader && (pixelShader->baseHash == 0x3220798430eaf1bbull || pixelShader->baseHash == 0x5c9f8f3853f91d4cull || pixelShader->baseHash == 0x2f2f452e073acb05ull))
 		_LogPickDraw(vertexShader, pixelShader, fbo, m_state.viewport, m_state.scissor);
 
 	if (isIndexed)
@@ -958,7 +958,8 @@ void D3D12Renderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 
 	if (LatteQuery_IsOcclusionQueryActive())
 	{
 		D3D12Query_CountDraw(true);
-		D3D12Query_LogDrawState(vertexShader, pixelShader, fbo, m_state.viewport, m_state.scissor, isIndexed ? hostIndexCount : count, instanceCount);
+		if (ActiveSettings::DiagnosticsEnabled()) // reads the depth buffer back and waits for the GPU
+			D3D12Query_LogDrawState(vertexShader, pixelShader, fbo, m_state.viewport, m_state.scissor, isIndexed ? hostIndexCount : count, instanceCount);
 	}
 
 	WriteDrawBreadcrumb(vertexShader->baseHash, pixelShader ? pixelShader->baseHash : 0, isIndexed ? hostIndexCount : count, instanceCount);

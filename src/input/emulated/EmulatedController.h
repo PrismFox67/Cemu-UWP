@@ -72,7 +72,12 @@ public:
 	void add_controller(std::shared_ptr<ControllerBase> controller);
 	void remove_controller(const std::shared_ptr<ControllerBase>& controller);
 	void clear_controllers();
-	const std::vector<std::shared_ptr<ControllerBase>>& get_controllers() const { return m_controllers; }
+	// a copy: the input thread and the UI walk the list while another thread may add or remove controllers
+	std::vector<std::shared_ptr<ControllerBase>> get_controllers() const
+	{
+		std::shared_lock lock(m_mutex);
+		return m_controllers;
+	}
 
 	bool is_mapping_down(uint64 mapping) const;
 	std::string get_mapping_name(uint64 mapping) const;

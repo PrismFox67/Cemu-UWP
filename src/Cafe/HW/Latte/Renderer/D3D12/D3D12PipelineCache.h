@@ -27,6 +27,10 @@ struct D3D12PipelineInfo
 	uint32 stencilRef = 0;
 	std::unique_ptr<RendererShaderD3D12> rectEmulationGS; // generated geometry shader for RECTS primitives
 	std::atomic<bool> isReady{ false }; // false while the PSO is still being created on a compile thread
+	// GPU thread only: how long draws have waited for this pipeline, and the key of the pipelines that can stand in for it
+	std::chrono::milliseconds waited{ 0 };
+	uint64 substituteKey = 0;
+	bool recordedBefore = false; // known from an earlier session (log only)
 	bool isValid() const { return isReady.load(std::memory_order_acquire) && pso != nullptr; }
 };
 
@@ -88,7 +92,10 @@ private:
 	std::unordered_map<uint64, std::shared_ptr<D3D12PipelineInfo>> m_pipelines;
 	// Smooth mode stand-ins (#573): pipelines grouped by _SubstituteKey, up to 4 per key
 	std::unordered_map<uint64, std::vector<std::shared_ptr<D3D12PipelineInfo>>> m_substitutes;
-	D3D12PipelineInfo* FindSubstitute(uint64 substituteKey);
+	D3D12PipelineInfo* FindSubstitute(uint64 substituteKey, bool log);
+	// what a draw uses while its pipeline is being created: waits as long as the setting and the target ask for, then
+	// returns the pipeline, a stand-in (Smooth), or the not yet valid pipeline (the draw is skipped)
+	D3D12PipelineInfo* WaitOrSubstitute(D3D12PipelineInfo* info, CachedFBOD3D12* fbo, uint64 vsHash, uint64 psHash, bool firstDraw);
 	std::shared_ptr<D3D12PipelineCompileQueue> m_compileQueue;
 	void OpenDiskCaches(uint64 titleId);
 	bool ResolveRecordedShaders(D3D12PipelineCompileJob& job);

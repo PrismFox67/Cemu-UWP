@@ -23,6 +23,12 @@ namespace HostIcons
 	const Icon* Get(TitleId titleId);
 	// the box art of a title, nullptr if it isn't downloaded (yet), turned off or GameTDB has none
 	const Icon* GetCover(TitleId titleId);
+	// frees a cover's pixels once they are uploaded, the texture stays cached under its textureKey
+	void ReleaseCoverPixels(TitleId titleId);
+	// forgets the loaded covers: their textures are gone with the launcher's renderer. ReloadCovers loads them again (from
+	// the disk) once there is a new one
+	void DropCovers();
+	void ReloadCovers();
 	// deletes the downloaded box art, the next Request downloads it again
 	void RefreshCovers();
 	// stops the worker (before a game starts: it mounts titles)

@@ -42,6 +42,7 @@ notes="Automatic Windows and Xbox (UWP) builds of this fork, refreshed on every 
 | File | What it is |
 |---|---|
 | \`cemu-uwp-x64.zip\` | **The Xbox app.** Install it through the Xbox Device Portal (as an update over the previous build). |
+| \`cemu-uwp-x64-pdb.zip\` | Debug symbols of the Xbox app, only for reading crash logs. |
 | \`cemu-d3d12-windows-x64.zip\` | Regular Cemu for Windows with the Direct3D 12 renderer added. |
 | \`cemu-host-win32-x64.zip\` | The Xbox frontend as a Windows program, for testing it on a PC (\`-pdb\` has the debug symbols). |
 | \`MK8_FirstPerson.zip\` | The Mario Kart 8 first person pack on its own, for other Cemu builds (the builds above include it). |

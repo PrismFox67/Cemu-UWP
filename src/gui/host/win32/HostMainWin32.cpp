@@ -225,6 +225,7 @@ namespace
 	{
 		std::vector<uint8>* out;
 		const std::function<void(uint64, uint64)>* progress;
+		const std::atomic_bool* cancel = nullptr;
 	};
 
 	size_t _HttpGetWrite(char* data, size_t size, size_t count, void* user)
@@ -237,13 +238,13 @@ namespace
 	int _HttpGetProgress(void* user, curl_off_t total, curl_off_t received, curl_off_t, curl_off_t)
 	{
 		auto* state = (HttpGetState*)user;
-		if (*state->progress)
+		if (state->progress && *state->progress)
 			(*state->progress)((uint64)received, (uint64)total);
-		return 0;
+		return state->cancel && *state->cancel ? 1 : 0; // 1 aborts the transfer
 	}
 }
 
-bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress)
+bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress, const std::atomic_bool* cancel)
 {
 	out.clear();
 	CURL* curl = curl_easy_init();
@@ -252,13 +253,16 @@ bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std:
 		error = "curl_easy_init failed";
 		return false;
 	}
-	HttpGetState state{ &out, &progress };
+	HttpGetState state{ &out, &progress, cancel };
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _HttpGetWrite);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, _HttpGetProgress);
 	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &state);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L); // nothing received for 20 s
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);

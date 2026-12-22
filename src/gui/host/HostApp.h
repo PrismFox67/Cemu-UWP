@@ -47,6 +47,8 @@ namespace HostApp
 	void OnChar(uint32 utf32);
 	// back button / B on Xbox. Returns true if the UI consumed it
 	bool OnBackRequested();
+	// a game link (cemu:?path=) opened while the app is already running
+	void RequestLaunch(const fs::path& path);
 
 	// --- emulator side ---
 	// true while the in-game menu has the controller (the game doesn't see input then)

@@ -82,6 +82,7 @@ namespace
 	};
 	int s_tab = kTabGames;
 	char s_newPathBuffer[1024]{};
+	bool s_settingsDirty = false; // settings changed, not saved yet
 	std::vector<std::function<void()>> s_deferred; // run after the frame (picker callbacks etc.)
 	std::optional<fs::path> s_pendingLaunch; // set by the file picker
 	std::function<void*(uint64, const uint8*, int, int)> s_textureProvider;
@@ -490,6 +491,8 @@ namespace
 		void* coverTexture = cover ? s_textureProvider(cover->textureKey, cover->rgba.data(), cover->width, cover->height) : nullptr;
 		if (coverTexture)
 		{
+			if (!cover->rgba.empty())
+				HostIcons::ReleaseCoverPixels(game.titleId);
 			drawList->AddImageRounded(coverTexture, min, max, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, 0) | a, r);
 			_DrawCardCaption(drawList, game, min, max, width, selected, alpha);
 			return;
@@ -1257,7 +1260,15 @@ namespace
 		}
 		s_installBrowse.running = true;
 		std::thread([roots = _InstallSearchRoots()]() {
-			auto found = HostTitleInstaller::FindCandidates(roots);
+			std::vector<HostTitleInstaller::Candidate> found;
+			try
+			{
+				found = HostTitleInstaller::FindCandidates(roots);
+			}
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "Host: install search failed: {}", ex.what()); // e.g. the USB drive was unplugged
+			}
 			cemuLog_log(LogType::Force, "Host: install search found {} title/update/DLC folders in {} places", found.size(), roots.size());
 			for (size_t i = 0; i < found.size() && i < 64; i++)
 				cemuLog_log(LogType::Force, "Host: install search: {} {} {:016x} v{} in {}", HostTitleInstaller::ContentTypeName(found[i].type), found[i].titleName, found[i].titleId, found[i].version, _pathToUtf8(found[i].folder));
@@ -1498,7 +1509,8 @@ namespace
 		{
 			// defaults for games without their own setting (the in-game menu changes it per game)
 			ImGui::SeparatorText(_TR("GamePad screen overlay"));
-			LatteScreenPiP pip = HostApp::GetOverlayDefaults();
+			static std::optional<LatteScreenPiP> s_editedPip; // written once the slider is released
+			LatteScreenPiP pip = s_editedPip ? *s_editedPip : HostApp::GetOverlayDefaults();
 			bool pipChanged = ImGui::Checkbox(_TR("Show the other screen as an overlay"), &pip.enabled);
 			const char* positions[] = { _TR("Top left"), _TR("Top right"), _TR("Bottom left"), _TR("Bottom right"), _TR("Center (split screen)"), _TR("Side by side") };
 			int position = std::clamp<int>(pip.corner, 0, LatteScreenPiP::kPositionCount - 1);
@@ -1527,7 +1539,12 @@ namespace
 				}
 			}
 			if (pipChanged)
-				HostApp::SetOverlayDefaults(pip);
+				s_editedPip = pip;
+			if (s_editedPip && !ImGui::IsAnyItemActive())
+			{
+				HostApp::SetOverlayDefaults(*s_editedPip);
+				s_editedPip.reset();
+			}
 		}
 		ImGui::SeparatorText(_TR("CPU"));
 		{
@@ -1904,12 +1921,23 @@ namespace
 				static uint64 s_importTitle = 0;
 				static std::vector<HostTools::ImportableSave> s_importList;
 				static int s_importConfirm = -1;
+				// looking for each game's save every frame is slow with many games or a USB save folder
+				static std::unordered_map<uint64, bool> s_hasSave;
+				static std::chrono::steady_clock::time_point s_hasSaveAt{};
+				if (std::chrono::steady_clock::now() - s_hasSaveAt > std::chrono::seconds(3))
+				{
+					s_hasSaveAt = std::chrono::steady_clock::now();
+					s_hasSave.clear();
+				}
 				for (const GameEntry& g : s_games)
 				{
 					const uint64 titleId = g.titleId;
 					ImGui::PushID((int)(titleId & 0x7fffffff));
 					ImGui::BeginDisabled(HostTools::IsBusy());
-					ImGui::BeginDisabled(!HostTools::HasTitleSave(titleId));
+					auto hasSave = s_hasSave.find(titleId);
+					if (hasSave == s_hasSave.end())
+						hasSave = s_hasSave.emplace(titleId, HostTools::HasTitleSave(titleId)).first;
+					ImGui::BeginDisabled(!hasSave->second);
 					if (ImGui::Button(_TR("Export save to USB")))
 					{
 						const std::string name = g.name;
@@ -2013,7 +2041,7 @@ namespace
 		if (ImGui::Button(_TR("Run first-time setup again")))
 			s_showSetup = true;
 		if (changed)
-			GetConfigHandle().Save();
+			s_settingsDirty = true; // saved in DrawLauncher, not for every step of a slider
 	}
 
 	int s_mappingPlayer = -1; // player whose button mapping is shown in the Controllers tab
@@ -2733,6 +2761,11 @@ std::optional<fs::path> HostUI::DrawLauncher()
 	else if (s_selectedGame != soundGame || (ImGui::GetCurrentContext()->NavId != soundFocus && soundFocus != 0))
 		HostSounds::Play(HostSounds::Sfx::Move);
 
+	if (s_settingsDirty && !ImGui::IsAnyItemActive())
+	{
+		s_settingsDirty = false;
+		GetConfigHandle().Save();
+	}
 	auto deferred = std::move(s_deferred);
 	s_deferred.clear();
 	for (auto& fn : deferred)
@@ -2772,6 +2805,9 @@ void HostUI::RequestGameListRefresh()
 
 bool HostUI::HandleBack()
 {
+	// B also closes a popup, drop-down list or text field; that press must not leave the tab as well
+	if (const ImGuiContext* context = ImGui::GetCurrentContext(); context && (context->OpenPopupStack.Size > 0 || context->ActiveId != 0 || context->IO.WantTextInput))
+		return false;
 	if (s_tab != 0)
 	{
 		s_tab = 0;

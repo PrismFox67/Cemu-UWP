@@ -1,4 +1,5 @@
 #include "gui/host/HostRemote.h"
+#include "gui/host/HostHttp.h"
 #include "config/CemuConfig.h"
 #include "Cafe/CafeSystem.h"
 
@@ -201,13 +202,9 @@ load();setInterval(()=>{if(!document.querySelector('input[type=range]:active'))l
 		const DWORD timeoutMs = 3000;
 		setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
 		setsockopt(socket.native_handle(), SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
-		asio::streambuf buf;
-		asio::read_until(socket, buf, "\r\n\r\n", ec);
-		if (ec || buf.size() > 16384)
-			return;
-		std::istream in(&buf);
 		std::string method, target;
-		in >> method >> target;
+		if (!HostHttp::ReadRequest(socket, method, target))
+			return;
 		std::string contentType, body;
 		const int status = HandleRequest(method, target, contentType, body);
 		const char* reason = status == 200 ? "OK" : status == 403 ? "Forbidden" : status == 400 ? "Bad Request" : "Not Found";
@@ -222,9 +219,15 @@ load();setInterval(()=>{if(!document.querySelector('input[type=range]:active'))l
 		s_acceptor->async_accept([](boost::system::error_code ec, tcp::socket socket) {
 			if (ec)
 			{
-				if (ec != asio::error::operation_aborted)
-					cemuLog_log(LogType::Force, "Phone remote: accept failed: {}", ec.message());
-				return; // stopped
+				if (ec == asio::error::operation_aborted)
+					return; // stopped
+				static int s_logged = 0;
+				if (s_logged < 5)
+					s_logged++, cemuLog_log(LogType::Force, "Phone remote: accept failed: {}, trying again", ec.message());
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+				HostHttp::Reopen(*s_acceptor, kPort);
+				_Accept();
+				return;
 			}
 			{
 				// #955: show in the log whether a phone reached us at all
@@ -234,7 +237,14 @@ load();setInterval(()=>{if(!document.querySelector('input[type=range]:active'))l
 				if (s_logged < 20 && !ec2)
 					s_logged++, cemuLog_log(LogType::Force, "Phone remote: connection from {}", remote.address().to_string());
 			}
-			_Serve(socket);
+			try
+			{
+				_Serve(socket);
+			}
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "Phone remote: request failed: {}", ex.what());
+			}
 			_Accept();
 		});
 	}

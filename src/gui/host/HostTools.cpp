@@ -50,28 +50,101 @@ namespace
 
 	// copies a file that may be open for writing (log.txt): fs::copy_file can fail on those, reading it works.
 	// The data is flushed to the device before returning: the target is usually a USB drive, and without the flush
-	// a copy made shortly before the app is closed or the drive is pulled ends up as the right size but all zero bytes
+	// a copy made shortly before the app is closed or the drive is pulled ends up as the right size but all zero bytes.
+	// It is written under a temporary name and renamed once complete, so an unreadable source, a full drive or a pulled
+	// drive never leaves a cut-off file that looks like a good copy
 	bool _CopyFile(const fs::path& from, const fs::path& to)
 	{
-		const std::string data = _ReadFile(from);
-		std::error_code ec;
-		if (data.empty() && !fs::exists(from, ec))
+		HANDLE in = CreateFile2(from.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, nullptr);
+		if (in == INVALID_HANDLE_VALUE)
+		{
+			cemuLog_log(LogType::Force, "Host: can't read {} (error {})", _pathToUtf8(from), GetLastError());
 			return false;
-		HANDLE file = CreateFile2(to.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
-		if (file == INVALID_HANDLE_VALUE)
+		}
+		LARGE_INTEGER expected{};
+		bool ok = GetFileSizeEx(in, &expected) != 0;
+		fs::path temp = to;
+		temp += ".cemucopy";
+		HANDLE out = ok ? CreateFile2(temp.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr) : INVALID_HANDLE_VALUE;
+		if (out == INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(in);
+			return false;
+		}
+		std::vector<char> buffer(1024 * 1024);
+		uint64 copied = 0;
+		while (ok)
+		{
+			DWORD read = 0, written = 0;
+			ok = ReadFile(in, buffer.data(), (DWORD)buffer.size(), &read, nullptr) != 0;
+			if (!ok || read == 0)
+				break;
+			ok = WriteFile(out, buffer.data(), read, &written, nullptr) && written == read;
+			copied += written;
+		}
+		ok = ok && copied >= (uint64)expected.QuadPart; // a log can grow while it's copied
+		ok = FlushFileBuffers(out) && ok;
+		CloseHandle(out);
+		CloseHandle(in);
+		std::error_code ec;
+		if (ok)
+		{
+			fs::rename(temp, to, ec); // replaces an existing file
+			ok = !ec;
+		}
+		if (!ok)
+		{
+			cemuLog_log(LogType::Force, "Host: copying {} to {} failed", _pathToUtf8(from), _pathToUtf8(to));
+			fs::remove(temp, ec);
+		}
+		return ok;
+	}
+
+	// copies a folder tree including empty folders, false if anything failed
+	bool _CopyTree(const fs::path& from, const fs::path& to, size_t* files = nullptr)
+	{
+		std::error_code ec;
+		fs::create_directories(to, ec);
+		if (ec)
 			return false;
 		bool ok = true;
-		size_t offset = 0;
-		while (ok && offset < data.size())
+		for (auto it = fs::recursive_directory_iterator(from, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
 		{
-			DWORD written = 0;
-			const DWORD chunk = (DWORD)std::min<size_t>(data.size() - offset, 1u << 24);
-			ok = WriteFile(file, data.data() + offset, chunk, &written, nullptr) && written == chunk;
-			offset += written;
+			std::error_code fileEc;
+			const fs::path target = to / it->path().lexically_relative(from);
+			if (it->is_directory(fileEc))
+			{
+				fs::create_directories(target, fileEc);
+				ok = ok && !fileEc;
+				continue;
+			}
+			if (fileEc)
+			{
+				ok = false;
+				continue;
+			}
+			if (!it->is_regular_file(fileEc))
+				continue;
+			fs::create_directories(target.parent_path(), fileEc);
+			if (!_CopyFile(it->path(), target))
+				ok = false;
+			else if (files)
+				(*files)++;
 		}
-		ok = FlushFileBuffers(file) && ok;
-		CloseHandle(file);
-		return ok;
+		return ok && !ec;
+	}
+
+	// _ReplaceSave moves the current save to '<save>.old' for a moment. If the app was closed right then, the save is
+	// still there under that name: put it back
+	void _RecoverMovedSave(const fs::path& save)
+	{
+		std::error_code ec;
+		fs::path old = save;
+		old += ".old";
+		if (!fs::is_directory(old, ec) || fs::exists(save, ec) || ec)
+			return;
+		fs::rename(old, save, ec);
+		cemuLog_log(LogType::Force, "Host: save {} was left moved aside, putting it back: {}", _pathToUtf8(save), ec ? ec.message() : std::string("ok"));
 	}
 
 	void _RunTask(std::string busyText, std::function<void()> task)
@@ -84,7 +157,15 @@ namespace
 		}
 		std::thread([task = std::move(task)]() {
 			SetThreadName("HostTools");
-			task();
+			try
+			{
+				task();
+			}
+			catch (const std::exception& ex)
+			{
+				cemuLog_log(LogType::Force, "Host: background task failed: {}", ex.what());
+				HostUI::PushMessage("Something went wrong", fmt::format("The task couldn't be finished: {}", ex.what()));
+			}
 			s_busy = false;
 		}).detach();
 	}
@@ -124,6 +205,14 @@ std::optional<HostTools::LastSessionProblem> HostTools::CheckLastSession()
 	LastSessionProblem problem;
 	// a crash log is definitive, also when the marker's last line says 'suspended' (#289: a relaunch crash was reported as
 	// 'closed by the console while suspended')
+	if (log.find("Device removed reason: DXGI_ERROR") != std::string::npos)
+	{
+		problem.title = "The graphics device was reset last time";
+		problem.text = fmt::format("{} closed because the console's graphics driver stopped responding. Turning off graphic packs or using a "
+			"lower resolution can help. Please send the log if it happens again.", game);
+		cemuLog_log(LogType::Force, "Host: the last session ended with a graphics device reset ({})", game);
+		return problem;
+	}
 	if (log.find("Crashlog for") != std::string::npos)
 	{
 		problem.title = "Cemu crashed last time";
@@ -352,28 +441,28 @@ void HostTools::StartSetSaveFolder(fs::path folder)
 			// #925: a game's save folder (usr/save/<high>/<low>) is copied as a whole or not at all. Mixing files of two
 			// different saves of one game (the old one at the target, newer ones from a session that used Cemu's own
 			// storage) can make the game call its save corrupted; a game whose save is already at the target keeps that one
+			// It is copied under a temporary name first: a copy that failed halfway must not count as 'already had a save'
+			// on the next try
 			auto copyTitle = [&](const fs::path& titleDir, const fs::path& targetTitle) {
-				std::error_code walkEc;
-				for (auto it = fs::recursive_directory_iterator(titleDir, walkEc); !walkEc && it != fs::recursive_directory_iterator(); it.increment(walkEc))
+				std::error_code copyEc;
+				fs::path temp = targetTitle;
+				temp += ".copying";
+				fs::remove_all(temp, copyEc);
+				size_t titleFiles = 0;
+				bool ok = _CopyTree(titleDir, temp, &titleFiles);
+				if (ok)
 				{
-					std::error_code fileEc;
-					if (!it->is_regular_file(fileEc))
-						continue;
-					const fs::path relative = it->path().lexically_relative(titleDir);
-					if (fileEc || relative.empty())
-					{
-						failed++;
-						continue;
-					}
-					const fs::path target = targetTitle / relative;
-					fs::create_directories(target.parent_path(), fileEc);
-					if (_CopyFile(it->path(), target))
-						files++;
-					else
-						failed++;
+					copyEc.clear();
+					fs::rename(temp, targetTitle, copyEc);
+					ok = !copyEc;
 				}
-				if (walkEc)
-					failed++; // the listing stopped early, not every save was copied
+				if (ok)
+					files += titleFiles;
+				else
+				{
+					fs::remove_all(temp, copyEc);
+					failed++;
+				}
 			};
 			ec.clear();
 			for (auto hi = fs::directory_iterator(source, ec); !ec && hi != fs::directory_iterator(); hi.increment(ec))
@@ -381,10 +470,17 @@ void HostTools::StartSetSaveFolder(fs::path folder)
 				std::error_code dirEc;
 				if (!hi->is_directory(dirEc))
 					continue;
+				std::vector<fs::path> movedAside;
+				for (auto lo = fs::directory_iterator(hi->path(), dirEc); !dirEc && lo != fs::directory_iterator(); lo.increment(dirEc))
+					if (lo->path().extension() == ".old")
+						movedAside.push_back(lo->path());
+				for (fs::path& old : movedAside)
+					_RecoverMovedSave(old.replace_extension());
+				dirEc.clear();
 				for (auto lo = fs::directory_iterator(hi->path(), dirEc); !dirEc && lo != fs::directory_iterator(); lo.increment(dirEc))
 				{
 					std::error_code loEc;
-					if (!lo->is_directory(loEc))
+					if (!lo->is_directory(loEc) || lo->path().has_extension()) // .old, .restore, .copying are leftovers
 						continue;
 					const fs::path targetTitle = targetSave / hi->path().filename() / lo->path().filename();
 					if (fs::exists(targetTitle, loEc))
@@ -402,8 +498,8 @@ void HostTools::StartSetSaveFolder(fs::path folder)
 		}
 		if (failed)
 		{
-			cemuLog_log(LogType::Force, "Host: save folder {} not set, {} save file(s) couldn't be copied", _pathToUtf8(folder), failed);
-			HostUI::PushMessage("Save folder not set", fmt::format("{} save files couldn't be copied to {}. Nothing was changed.", failed, _pathToUtf8(folder)));
+			cemuLog_log(LogType::Force, "Host: save folder {} not set, the saves of {} game(s) couldn't be copied", _pathToUtf8(folder), failed);
+			HostUI::PushMessage("Save folder not set", fmt::format("The saves of {} games couldn't be copied to {} (drive full?). Cemu keeps using the current save folder.", failed, _pathToUtf8(folder)));
 			return;
 		}
 		GetConfig().mlc_path = _pathToUtf8(folder);
@@ -603,26 +699,6 @@ namespace
 		return ActiveSettings::GetMlcPath(fmt::format("usr/save/{:08x}/{:08x}", (uint32)(titleId >> 32), (uint32)titleId));
 	}
 
-	// copies a folder tree, false if any file failed
-	bool _CopyTree(const fs::path& from, const fs::path& to, uint64* bytes = nullptr)
-	{
-		std::error_code ec;
-		bool ok = true;
-		for (auto it = fs::recursive_directory_iterator(from, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
-		{
-			std::error_code fileEc;
-			if (!it->is_regular_file(fileEc))
-				continue;
-			const fs::path target = to / it->path().lexically_relative(from);
-			fs::create_directories(target.parent_path(), fileEc);
-			if (!_CopyFile(it->path(), target))
-				ok = false;
-			else if (bytes)
-				*bytes += it->file_size(fileEc);
-		}
-		return ok && !ec;
-	}
-
 	uint64 _TreeSize(const fs::path& dir)
 	{
 		std::error_code ec;
@@ -675,7 +751,11 @@ namespace
 			cemuLog_log(LogType::Force, "Host: save backup of {:016x} skipped ({} MB is over 64 MB)", titleId, size / (1024 * 1024));
 			return false;
 		}
-		const fs::path target = _SaveBackupRoot() / fmt::format("{:016x}", titleId) / ((kind == 1 ? "replaced-" : "") + _BackupStamp());
+		const std::string name = (kind == 1 ? "replaced-" : "") + _BackupStamp();
+		const fs::path folder = _SaveBackupRoot() / fmt::format("{:016x}", titleId);
+		fs::path target = folder / name;
+		for (int i = 2; fs::exists(target, ec); i++) // two backups within a second
+			target = folder / fmt::format("{}_{}", name, i);
 		if (!_CopyTree(save, target))
 		{
 			cemuLog_log(LogType::Force, "Host: save backup of {:016x} to {} failed", titleId, _pathToUtf8(target));
@@ -692,11 +772,24 @@ namespace
 		return true;
 	}
 
+	size_t _CountFiles(const fs::path& dir)
+	{
+		std::error_code ec;
+		size_t count = 0;
+		for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+		{
+			std::error_code fileEc;
+			count += it->is_regular_file(fileEc) ? 1 : 0;
+		}
+		return count;
+	}
+
 	// copies 'from' next to the game's save and swaps it in; the caller backs the current save up first
 	bool _ReplaceSave(uint64 titleId, const fs::path& from, const char* failTitle)
 	{
 		const fs::path save = _TitleSavePath(titleId);
 		std::error_code ec;
+		_RecoverMovedSave(save);
 		const fs::path temp = save.parent_path() / (_pathToUtf8(save.filename()) + ".restore");
 		fs::remove_all(temp, ec);
 		fs::create_directories(save.parent_path(), ec);
@@ -707,22 +800,56 @@ namespace
 			HostUI::PushMessage(failTitle, "The save couldn't be copied. Your current save was not changed.");
 			return false;
 		}
+		if (_CountFiles(temp) == 0)
+		{
+			fs::remove_all(temp, ec);
+			HostUI::PushMessage(failTitle, "That save has no files in it. Your current save was not changed.");
+			return false;
+		}
+		// move the current save aside instead of deleting it, so it can be put back if the swap fails
+		fs::path old = save;
+		old += ".old";
 		ec.clear();
-		fs::remove_all(save, ec);
-		ec.clear();
+		const bool hadSave = fs::exists(save, ec);
+		if (!ec && hadSave)
+		{
+			fs::remove_all(old, ec);
+			ec.clear();
+			fs::rename(save, old, ec);
+		}
+		if (ec)
+		{
+			const std::string reason = ec.message();
+			fs::remove_all(temp, ec);
+			cemuLog_log(LogType::Force, "Host: moving the current save of {:016x} aside failed: {}", titleId, reason);
+			HostUI::PushMessage(failTitle, fmt::format("The current save couldn't be moved ({}). It was not changed.", reason));
+			return false;
+		}
 		fs::rename(temp, save, ec);
 		if (ec)
 		{
-			cemuLog_log(LogType::Force, "Host: putting the save of {:016x} in place failed: {}", titleId, ec.message());
-			HostUI::PushMessage(failTitle, fmt::format("Moving the save into place failed ({}). The previous save is in CemuBackups/auto.", ec.message()));
+			const std::string reason = ec.message();
+			bool restored = !hadSave;
+			if (hadSave)
+			{
+				ec.clear();
+				fs::rename(old, save, ec);
+				restored = !ec;
+			}
+			fs::remove_all(temp, ec);
+			cemuLog_log(LogType::Force, "Host: putting the save of {:016x} in place failed: {} (previous save {})", titleId, reason, restored ? "kept" : "still moved aside");
+			HostUI::PushMessage(failTitle, restored ? fmt::format("Moving the save into place failed ({}). Your current save was not changed.", reason)
+				: fmt::format("Moving the save into place failed ({}). Your previous save is put back the next time you start the game, and a copy is in CemuBackups/auto.", reason));
 			return false;
 		}
+		fs::remove_all(old, ec);
 		return true;
 	}
 }
 
 void HostTools::BackupTitleSave(uint64 titleId)
 {
+	_RecoverMovedSave(_TitleSavePath(titleId));
 	_MakeBackup(titleId, 0, 3);
 }
 
@@ -751,7 +878,13 @@ void HostTools::StartRestoreSaveBackup(uint64 titleId)
 			return;
 		const fs::path newest = list.back();
 		// keep the save being replaced apart from the start backups (the last 2), so restoring again still picks the start backup
-		_MakeBackup(titleId, 1, 2);
+		// and never replace a save without a copy of it
+		_RecoverMovedSave(_TitleSavePath(titleId));
+		if (HostTools::HasTitleSave(titleId) && !_MakeBackup(titleId, 1, 2))
+		{
+			HostUI::PushMessage("Save not restored", "Your current save couldn't be backed up first (over 64 MB or no space), so it was left as it is.");
+			return;
+		}
 		if (!_ReplaceSave(titleId, newest, "Save not restored"))
 			return;
 		cemuLog_log(LogType::Force, "Host: save of {:016x} restored from {}", titleId, _pathToUtf8(newest));
@@ -874,6 +1007,7 @@ void HostTools::StartImportSave(uint64 titleId, fs::path from)
 			return;
 		}
 		// never replace a save without a copy of it
+		_RecoverMovedSave(_TitleSavePath(titleId));
 		if (HostTools::HasTitleSave(titleId) && !_MakeBackup(titleId, 1, 2))
 		{
 			HostUI::PushMessage("Save not imported", "Your current save couldn't be backed up first (over 64 MB or no space), so it was left as it is.");

@@ -166,6 +166,28 @@ namespace
 	// one catalog per language, loaded on first use and kept, so texts returned before a language change stay valid
 	std::unordered_map<std::string, std::unordered_map<std::string, std::string>> s_catalogs;
 
+	// the printf specifiers of a text in order ("%s", "%d", "%.1f"), "%%" isn't one
+	std::vector<std::string> _Specifiers(const std::string& text)
+	{
+		std::vector<std::string> result;
+		for (size_t i = 0; i < text.size(); i++)
+		{
+			if (text[i] != '%')
+				continue;
+			if (i + 1 < text.size() && text[i + 1] == '%')
+			{
+				i++;
+				continue;
+			}
+			const size_t end = text.find_first_of("diouxXeEfFgGaAcspn", i + 1);
+			result.emplace_back(text.substr(i, end == std::string::npos ? std::string::npos : end - i + 1));
+			if (end == std::string::npos)
+				break;
+			i = end;
+		}
+		return result;
+	}
+
 	// own texts of the user (or a tester translating): "English text<TAB>translation" per line, # starts a comment
 	void _LoadOverlay(const std::string& code, std::unordered_map<std::string, std::string>& catalog)
 	{
@@ -178,7 +200,14 @@ namespace
 			const size_t tab = line.find('\t');
 			if (line.empty() || line[0] == '#' || tab == std::string::npos || tab == 0 || tab + 1 == line.size())
 				continue;
-			catalog[line.substr(0, tab)] = line.substr(tab + 1);
+			const std::string english = line.substr(0, tab), translated = line.substr(tab + 1);
+			if (_Specifiers(english) != _Specifiers(translated))
+			{
+				// used as a format string: a missing or different specifier would read garbage or crash
+				cemuLog_log(LogType::Force, "Host: translation of '{}' ignored, its % placeholders differ from the English text", english);
+				continue;
+			}
+			catalog[english] = translated;
 		}
 	}
 

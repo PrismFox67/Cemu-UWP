@@ -22,6 +22,7 @@ add_library(CemuHostFrontend
 	HostStats.cpp
 	HostStats.h
 	HostSounds.h
+	HostHttp.h
 	HostPlatform.h
 	HostRemote.cpp
 	HostRemote.h

@@ -6,6 +6,7 @@
 #include "gui/host/HostIcons.h"
 #include "gui/host/HostMusic.h"
 #include "gui/host/HostSounds.h"
+#include "gui/host/HostTitleInstaller.h"
 #include "gui/host/HostTools.h"
 #include "gui/host/HostRemote.h"
 #include "gui/host/HostCompanion.h"
@@ -82,7 +83,7 @@ namespace
 	State s_state = State::Launcher;
 	ImGuiContext* s_launcherContext = nullptr;
 	std::unique_ptr<LauncherRenderer> s_launcher;
-	bool s_launcherFailed = false;
+	std::chrono::steady_clock::time_point s_launcherRetryAt{}; // set while creating the launcher's renderer fails
 	std::optional<fs::path> s_pendingLaunch;
 	// #922 test: CEMU_HOST_TEST_RELAUNCH=<n> exits to the game list 45 s after each start and starts the same game again,
 	// n times (PC check that repeated launches in one run don't leak)
@@ -160,9 +161,16 @@ namespace
 			}
 		}
 		lines.push_back(fmt::format("{:016x} {} {} {} {}", titleId, pip.enabled ? 1 : 0, pip.corner, pip.size, (int)std::lround(pip.opacity * 100.0f)));
-		std::ofstream out(_OverlaySettingsPath(), std::ios::trunc);
+		const fs::path path = _OverlaySettingsPath();
+		fs::path temp = path;
+		temp += ".tmp";
+		std::ofstream out(temp, std::ios::trunc);
 		for (const auto& l : lines)
 			out << l << '\n';
+		out.close();
+		std::error_code ec;
+		if (out)
+			fs::rename(temp, path, ec);
 	}
 
 	void _ChangeOverlay(int item, int direction)
@@ -386,8 +394,26 @@ namespace
 			HostGraphicPacks::SaveToConfig();
 	}
 
+	// background work that changes files a game uses: saves, installed titles, graphic packs. Empty if there's none
+	std::string _LaunchBlocker()
+	{
+		if (HostTools::IsBusy())
+			return HostTools::GetBusyText();
+		if (HostTitleInstaller::IsBusy())
+			return "Installing a title...";
+		if (HostGraphicPacks::IsBusy())
+			return "Updating the graphic packs...";
+		return {};
+	}
+
 	void _LaunchGame(const fs::path& path)
 	{
+		if (const std::string blocker = _LaunchBlocker(); !blocker.empty())
+		{
+			cemuLog_log(LogType::Force, "Host: not launching {} yet: {}", _pathToUtf8(path), blocker);
+			HostUI::PushMessage("Not ready yet", fmt::format("{}\n\nStart the game again when this is finished.", blocker));
+			return;
+		}
 		HostIcons::Stop(); // it mounts titles, finish before the game's title is mounted
 		std::string error;
 		if (!_PrepareTitle(path, error))
@@ -424,6 +450,7 @@ namespace
 
 		// the emulator renders into the same window, the launcher has to give up its swap chain first
 		s_launcher.reset();
+		HostIcons::DropCovers(); // about 3 MB each, the game needs the memory
 
 		auto& windowInfo = _WindowInfo();
 		try
@@ -498,22 +525,31 @@ namespace
 			return;
 
 		ImGui::SetCurrentContext(s_launcherContext);
-		if (!s_launcher && !s_launcherFailed)
+		if (!s_launcher && std::chrono::steady_clock::now() >= s_launcherRetryAt)
 		{
 			try
 			{
 				s_launcher = std::make_unique<LauncherRenderer>(HostPlatform::GetRenderTarget(), w, h, s_launcherContext);
+				s_launcherRetryAt = {};
+				HostIcons::ReloadCovers();
 			}
 			catch (const std::exception& ex)
 			{
-				s_launcherFailed = true;
+				// try again every few seconds, after a graphics driver reset the device comes back by itself
+				const bool first = s_launcherRetryAt == std::chrono::steady_clock::time_point{};
+				s_launcherRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				if (!first)
+					return;
 				cemuLog_log(LogType::Force, "Host: failed to create the launcher renderer: {}", ex.what());
 				WindowSystem::ShowErrorDialog(ex.what(), "Direct3D 12 error");
 				return;
 			}
 		}
 		if (!s_launcher)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(16)); // nothing presents, so nothing limits the loop
 			return;
+		}
 
 		if (HostUI::SetScale(_UIScale()))
 			s_launcher->InvalidateFonts();
@@ -549,6 +585,7 @@ namespace
 		{
 			cemuLog_log(LogType::Force, "Host: launcher device lost, recreating");
 			s_launcher.reset();
+			HostIcons::DropCovers();
 		}
 		if (launch && !s_pendingLaunch)
 			s_pendingLaunch = *launch; // started at the beginning of the next frame (after the game list scan)
@@ -1575,7 +1612,23 @@ bool HostApp::Initialize(const InitOptions& options, std::string& errorOut)
 	const bool firstStart = !fs::exists(settingsPath, ec);
 	NetworkConfig::LoadOnce();
 	if (!firstStart)
-		GetConfigHandle().Load();
+	{
+		// settings.xml.bak is the last settings file that loaded fine. A damaged settings.xml (storage full, power cut) is
+		// replaced with it instead of silently starting over with the defaults
+		fs::path backupPath = settingsPath, damagedPath = settingsPath;
+		backupPath += ".bak";
+		damagedPath += ".damaged";
+		if (GetConfigHandle().Load())
+			fs::copy_file(settingsPath, backupPath, fs::copy_options::overwrite_existing, ec);
+		else
+		{
+			fs::copy_file(settingsPath, damagedPath, fs::copy_options::overwrite_existing, ec);
+			ec.clear();
+			const bool restored = fs::exists(backupPath, ec) && fs::copy_file(backupPath, settingsPath, fs::copy_options::overwrite_existing, ec) && GetConfigHandle().Load();
+			cemuLog_log(LogType::Force, "Host: settings.xml is damaged (kept as settings.xml.damaged), {}", restored ? "using settings.xml.bak" : "starting with the default settings");
+			HostUI::PushMessage("Settings file was damaged", restored ? "Cemu went back to the settings from the last good start." : "Cemu couldn't read your settings and starts with the default ones.");
+		}
+	}
 	GetConfigHandle().Save();
 
 	// save folder on a USB drive (GitHub #6): when the drive isn't there, this session uses the app's own mlc01 and the
@@ -2104,8 +2157,26 @@ bool HostApp::OnBackRequested()
 		}
 		return true; // never let the system navigate away (that would suspend the app)
 	}
+	if (HostControllers::IsCapturing())
+		return true; // B is being assigned to a button
+	if (s_launcherContext)
+		ImGui::SetCurrentContext(s_launcherContext);
 	HostUI::HandleBack();
 	return true;
+}
+
+void HostApp::RequestLaunch(const fs::path& path)
+{
+	if (path.empty())
+		return;
+	if (s_state != State::Launcher)
+	{
+		cemuLog_log(LogType::Force, "Host: link to {} ignored, a game is running", _pathToUtf8(path));
+		LatteOverlay_pushNotification("Close this game first to start another one", 5000);
+		return;
+	}
+	cemuLog_log(LogType::Force, "Host: link to {} opened", _pathToUtf8(path));
+	s_pendingLaunch = path;
 }
 
 bool HostApp::IsInGameMenuOpen()
@@ -2113,13 +2184,18 @@ bool HostApp::IsInGameMenuOpen()
 	return s_menuOpen;
 }
 
+static std::optional<LatteScreenPiP> s_overlayDefaults; // the settings tab asks every frame
+
 LatteScreenPiP HostApp::GetOverlayDefaults()
 {
-	return _LoadOverlaySettings(0);
+	if (!s_overlayDefaults)
+		s_overlayDefaults = _LoadOverlaySettings(0);
+	return *s_overlayDefaults;
 }
 
 void HostApp::SetOverlayDefaults(const LatteScreenPiP& pip)
 {
+	s_overlayDefaults = pip;
 	_SaveOverlaySettings(0, pip);
 }
 

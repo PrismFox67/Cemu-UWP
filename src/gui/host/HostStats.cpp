@@ -47,6 +47,8 @@ namespace HostStats
 		return fmt::format("{:08x}{:08x}{:08x}{:08x}", rd(), rd(), rd(), rd());
 	}
 
+	std::mutex s_sendMutex; // a delete request must not be overtaken by a heartbeat with the same id
+
 	// #959: deletes everything the server has for this id, on a short-lived thread (never blocks the UI)
 	void _Forget(std::string iid)
 	{
@@ -54,6 +56,7 @@ namespace HostStats
 			return;
 		std::thread([iid, url = _Endpoint() + "/v1/forget"] {
 			SetThreadName("HostStatsForget");
+			std::lock_guard send(s_sendMutex);
 			std::string error;
 			const bool ok = HostPlatform::HttpPostJson(url, fmt::format(R"({{"iid":"{}"}})", iid), error, 5000);
 			cemuLog_log(LogType::Force, "Stats: delete request for id {}... {}", iid.substr(0, 4), ok ? "done" : "failed (" + error + ")");
@@ -102,8 +105,9 @@ namespace HostStats
 			c.stats_iid = _NewId();
 		if (!yes)
 		{
-			_Forget(c.stats_iid.GetValue()); // turning it off also deletes what was sent
+			const std::string old = c.stats_iid.GetValue();
 			c.stats_iid = std::string();
+			_Forget(old); // turning it off also deletes what was sent
 		}
 		GetConfigHandle().Save();
 		cemuLog_log(LogType::Force, "Stats: sharing {}{}", yes ? "on, id " : "off", yes ? GetIdPrefix() + "..." : "");
@@ -115,8 +119,9 @@ namespace HostStats
 		auto& c = GetConfig();
 		if (!IsEnabled())
 			return;
-		_Forget(c.stats_iid.GetValue());
+		const std::string old = c.stats_iid.GetValue();
 		c.stats_iid = _NewId();
+		_Forget(old); // after the change, so no later heartbeat uses the old id
 		GetConfigHandle().Save();
 		cemuLog_log(LogType::Force, "Stats: stats deleted, new id {}...", GetIdPrefix());
 	}
@@ -140,6 +145,7 @@ namespace HostStats
 
 	void _SendHeartbeat(uint64 titleId)
 	{
+		std::lock_guard send(s_sendMutex);
 		if (!IsEnabled())
 			return;
 		std::string error;

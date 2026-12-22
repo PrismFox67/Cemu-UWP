@@ -215,6 +215,7 @@ public:
 
 	void SubmitCommandList(bool waitIdle = false);
 	void WaitForIdle();
+	void WaitForIdleNoThrow();
 	bool IsUma() const { return m_isUma; }
 	bool IsCacheCoherentUma() const { return m_isCacheCoherentUma; }
 	// like Vulkan: a query or readback result the game waits for is submitted within a few draws, not at the end of a

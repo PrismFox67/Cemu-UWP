@@ -52,6 +52,7 @@ namespace
 	bool s_quit = false;
 	bool s_visible = true;
 	bool s_activated = false;
+	bool s_hostReady = false; // HostApp is initialized
 	bool s_isXbox = false;
 	fs::path s_activationLaunchPath;
 
@@ -299,6 +300,8 @@ namespace
 				// nothing to render with, show the error through the launcher if possible, otherwise just quit
 				s_quit = true;
 			}
+			else
+				s_hostReady = true;
 
 			while (!s_quit)
 			{
@@ -315,6 +318,7 @@ namespace
 					dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessOneAndAllPending);
 				}
 			}
+			s_hostReady = false;
 			HostApp::Shutdown();
 			CoreApplication::Exit();
 		}
@@ -328,7 +332,13 @@ namespace
 			try
 			{
 				if (args.Kind() == ActivationKind::Protocol)
-					s_activationLaunchPath = _LaunchPathFromProtocol(args);
+				{
+					const fs::path path = _LaunchPathFromProtocol(args);
+					if (s_hostReady)
+						HostApp::RequestLaunch(path); // Cemu was already open
+					else
+						s_activationLaunchPath = path;
+				}
 			}
 			catch (...)
 			{
@@ -494,7 +504,27 @@ bool HostPlatform::HttpPostJson(const std::string& url, const std::string& body,
 	}
 }
 
-bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress)
+// waits for a WinRT operation, at most 20 s or until *cancel is set. .get() has no time limit, a dead connection would
+// block the worker thread (and the game start that waits for it)
+template<typename TOperation>
+static auto _WaitFor(const TOperation& operation, const std::atomic_bool* cancel)
+{
+	auto done = std::make_shared<winrt::handle>(CreateEventExW(nullptr, nullptr, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS));
+	operation.Completed([done](auto const&, auto const&) { SetEvent(done->get()); });
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	while (WaitForSingleObjectEx(done->get(), 200, FALSE) == WAIT_TIMEOUT)
+	{
+		const bool cancelled = cancel && *cancel;
+		if (cancelled || std::chrono::steady_clock::now() >= deadline)
+		{
+			operation.Cancel();
+			throw winrt::hresult_error(HRESULT_FROM_WIN32(cancelled ? ERROR_CANCELLED : ERROR_TIMEOUT), cancelled ? L"cancelled" : L"timed out");
+		}
+	}
+	return operation.GetResults();
+}
+
+bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress, const std::atomic_bool* cancel)
 {
 	using namespace winrt::Windows::Web::Http;
 	using namespace winrt::Windows::Storage::Streams;
@@ -504,7 +534,7 @@ bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std:
 		HttpClient client;
 		// GitHub's API rejects requests without a user agent, and the version string isn't a valid product token
 		client.DefaultRequestHeaders().UserAgent().TryParseAdd(L"Cemu-UWP/1.0");
-		HttpResponseMessage response = client.GetAsync(Uri(winrt::to_hstring(std::string_view(url))), HttpCompletionOption::ResponseHeadersRead).get();
+		HttpResponseMessage response = _WaitFor(client.GetAsync(Uri(winrt::to_hstring(std::string_view(url))), HttpCompletionOption::ResponseHeadersRead), cancel);
 		if (!response.IsSuccessStatusCode())
 		{
 			error = fmt::format("HTTP {} {}", (int)response.StatusCode(), winrt::to_string(response.ReasonPhrase()));
@@ -515,12 +545,12 @@ bool HostPlatform::HttpGet(const std::string& url, std::vector<uint8>& out, std:
 			total = length.Value();
 		if (total != 0)
 			out.reserve((size_t)total);
-		IInputStream stream = response.Content().ReadAsInputStreamAsync().get();
+		IInputStream stream = _WaitFor(response.Content().ReadAsInputStreamAsync(), cancel);
 		constexpr uint32 kChunkSize = 256 * 1024;
 		Buffer buffer(kChunkSize);
 		while (true)
 		{
-			IBuffer chunk = stream.ReadAsync(buffer, kChunkSize, InputStreamOptions::Partial).get();
+			IBuffer chunk = _WaitFor(stream.ReadAsync(buffer, kChunkSize, InputStreamOptions::Partial), cancel);
 			const uint32 length = chunk.Length();
 			if (length == 0)
 				break;

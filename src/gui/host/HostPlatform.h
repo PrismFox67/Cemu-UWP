@@ -9,6 +9,7 @@
 
 #include "interface/WindowSystem.h"
 
+#include <atomic>
 #include <functional>
 
 namespace HostPlatform
@@ -34,8 +35,9 @@ namespace HostPlatform
 	const char* GetName();
 
 	// downloads a URL (https, follows redirects) into memory. Blocks, call it from a worker thread. progress gets the
-	// received and total byte count (total is 0 if unknown). On failure returns false and describes the problem in error
-	bool HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress = {});
+	// received and total byte count (total is 0 if unknown). On failure returns false and describes the problem in error.
+	// Gives up when nothing arrives for about 20 seconds, or soon after *cancel is set
+	bool HttpGet(const std::string& url, std::vector<uint8>& out, std::string& error, const std::function<void(uint64 received, uint64 total)>& progress = {}, const std::atomic_bool* cancel = nullptr);
 	// #958: POST a small JSON body, gives up after timeoutMs. True on a 2xx answer
 	bool HttpPostJson(const std::string& url, const std::string& body, std::string& error, uint32 timeoutMs = 5000);
 

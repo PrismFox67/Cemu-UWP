@@ -51,6 +51,13 @@ public:
 	[[nodiscard]] static fs::path GetConfigPath(TArgs&&... args){ return GetPath(s_config_path, std::forward<TArgs>(args)...); };
 	template <typename ...TArgs>
 	[[nodiscard]] static fs::path GetCachePath(TArgs&&... args){ return GetPath(s_external_data_path.empty() ? s_cache_path : s_external_data_path, std::forward<TArgs>(args)...); };
+	// extra graphics diagnostics in log.txt, some of them make the game wait for the GPU: only with a file
+	// diagnostics.txt in the user data folder. Checked once per app start
+	[[nodiscard]] static bool DiagnosticsEnabled()
+	{
+		static const bool s_enabled = []() { std::error_code ec; return fs::exists(GetUserDataPath("diagnostics.txt"), ec); }();
+		return s_enabled;
+	}
 	// #849 (Xbox frontend): a 'Cemu data folder' on a USB drive. Set once at start, before anything reads these paths: the
 	// cache path (shaderCache) and the user data folders in kExternalDataFolders then live there; settings.xml, keys, logs
 	// and everything else stay in the user data path. Empty = off

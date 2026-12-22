@@ -104,12 +104,16 @@ D3D12Renderer::~D3D12Renderer()
 {
 	// Shutdown() is expected to have been called already
 	if (m_device)
-		WaitForIdle();
+		WaitForIdleNoThrow();
 	occlusionQuery_destroyAll();
 	m_imgui.reset();
 	m_pipelineCache.reset();
 	m_internal.reset();
+	if (m_pendingPresentSwapChain == m_swapChainMain.get())
+		m_pendingPresentSwapChain = nullptr;
 	m_swapChainMain.reset();
+	if (m_pendingPresentSwapChain == m_swapChainPad.get())
+		m_pendingPresentSwapChain = nullptr;
 	m_swapChainPad.reset();
 	m_deferredReleaser.ReleaseAll();
 	RendererShaderD3D12::Shutdown();
@@ -404,6 +408,22 @@ void D3D12Renderer::WaitForIdle()
 		SubmitCommandList(false);
 	WaitForSubmission(m_lastSubmittedFenceValue);
 	ProcessFinishedSubmissions();
+}
+
+// for teardown: a removed device never finishes anything, and an exception leaving the destructor would end the app before
+// the renderer can be created again (#873) or the error is shown
+void D3D12Renderer::WaitForIdleNoThrow()
+{
+	if (FAILED(m_device->GetDeviceRemovedReason()))
+		return;
+	try
+	{
+		WaitForIdle();
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "D3D12: waiting for the GPU during shutdown failed: {}", ex.what());
+	}
 }
 
 void D3D12Renderer::ResetCommandList()
@@ -906,14 +926,22 @@ void D3D12Renderer::Initialize()
 
 void D3D12Renderer::Shutdown()
 {
-	WaitForIdle();
+	WaitForIdleNoThrow();
 	DeleteFontTextures();
 	m_imgui.reset();
 	surfaceCopy_shutdown();
 	m_pipelineCache->Clear();
 	Renderer::Shutdown();
-	WaitForIdle();
+	WaitForIdleNoThrow();
 	m_deferredReleaser.ReleaseAll();
+	if (m_implicitCacheTesting && SUCCEEDED(m_device->GetDeviceRemovedReason()))
+	{
+		// the game was closed before the test was over: nothing failed, test again next time (only a launch that dies
+		// leaves "testing" behind)
+		m_implicitCacheTesting = false;
+		std::error_code ec;
+		fs::remove(ActiveSettings::GetCachePath("shaderCache/driver/d3d12/implicit_cache_test.txt"), ec);
+	}
 	// a reset during teardown otherwise only shows up later, without breadcrumbs, when the launcher uses the device
 	if (!D3D12_Checkpoint(m_device.Get(), "renderer shutdown"))
 		LogDeviceRemovedData();
@@ -1001,7 +1029,9 @@ void D3D12Renderer::ShutdownSurface(bool mainWindow)
 {
 	if (mainWindow)
 	{
-		WaitForIdle();
+		WaitForIdleNoThrow();
+		if (m_pendingPresentSwapChain == m_swapChainMain.get())
+			m_pendingPresentSwapChain = nullptr;
 		m_swapChainMain.reset();
 		return;
 	}
@@ -1013,6 +1043,8 @@ void D3D12Renderer::ShutdownSurface(bool mainWindow)
 	{
 		// render thread is not running (e.g. no game loaded), destroy it here
 		std::lock_guard _l(m_padSwapChainMutex);
+		if (m_pendingPresentSwapChain == m_swapChainPad.get())
+			m_pendingPresentSwapChain = nullptr;
 		m_swapChainPad.reset();
 		m_padShutdownRequested = false;
 	}
@@ -1024,6 +1056,8 @@ void D3D12Renderer::ProcessPadSwapChainShutdown()
 		return;
 	std::lock_guard _l(m_padSwapChainMutex);
 	WaitForIdle();
+	if (m_pendingPresentSwapChain == m_swapChainPad.get())
+		m_pendingPresentSwapChain = nullptr;
 	m_swapChainPad.reset();
 	m_padShutdownRequested = false;
 }
@@ -1555,10 +1589,12 @@ void D3D12_AbTitleStop()
 		s_abTitleRunning = false;
 	}
 	const std::string names = D3D12_AbToggleNames("+");
+	if (names.empty())
+		return; // only test runs with a switch set, the copies piled up on the console after every game
 	const std::time_t now = std::time(nullptr);
 	std::tm local{};
 	localtime_s(&local, &now);
-	const std::string fileName = fmt::format("log_{:02}{:02}{:02}_{}.txt", local.tm_hour, local.tm_min, local.tm_sec, names.empty() ? "baseline" : names);
+	const std::string fileName = fmt::format("log_{:02}{:02}{:02}_{}.txt", local.tm_hour, local.tm_min, local.tm_sec, names);
 	cemuLog_log(LogType::Force, "Magnesis A/B: title stopped, log copied to ablogs/{}", fileName);
 	cemuLog_waitForFlush();
 	std::error_code ec;

@@ -1605,7 +1605,7 @@ static uint64 _SubstituteKey(const LatteFetchShader* fetchShader, const LatteDec
 	return h;
 }
 
-D3D12PipelineInfo* D3D12PipelineCache::FindSubstitute(uint64 substituteKey)
+D3D12PipelineInfo* D3D12PipelineCache::FindSubstitute(uint64 substituteKey, bool log)
 {
 	auto it = m_substitutes.find(substituteKey);
 	if (it == m_substitutes.end())
@@ -1614,6 +1614,8 @@ D3D12PipelineInfo* D3D12PipelineCache::FindSubstitute(uint64 substituteKey)
 	{
 		if (!candidate->isValid())
 			continue;
+		if (!log)
+			return candidate.get();
 		// #868: at most 4 lines per second for the whole session (was 32 lines total, used up during boot, so a later
 		// glitch, e.g. BOTW after fast travel, had no trace in the log); the counter says how many were not logged
 		static auto s_windowStart = std::chrono::steady_clock::now();
@@ -1637,13 +1639,82 @@ D3D12PipelineInfo* D3D12PipelineCache::FindSubstitute(uint64 substituteKey)
 	return nullptr;
 }
 
+D3D12PipelineInfo* D3D12PipelineCache::WaitOrSubstitute(D3D12PipelineInfo* info, CachedFBOD3D12* fbo, uint64 vsHash, uint64 psHash, bool firstDraw)
+{
+	// Skipping draws is only a last resort: games render some things only once, and a skipped draw can leave them
+	// black for good (Mario Kart 8's race scene stayed black when draws were skipped right away). Wait like a synchronous compile would, but give up on the driver
+	// after a while so a pathological compile (minutes on Intel) can't freeze the game.
+	// The waits share a budget of 2 s per 4 s: the Xbox's driver takes ~2.5 s per pipeline, and with many new ones
+	// (a graphic pack, a game update) each draw waiting 2 s froze the game for minutes
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_waitWindowStart >= std::chrono::seconds(4))
+	{
+		m_waitWindowStart = now;
+		m_waitedInWindow = std::chrono::milliseconds(0);
+	}
+	// Settings → "New shaders": smooth doesn't wait for draws to the screen sized targets the game redraws every frame
+	// (they pop in), accurate always waits (stutters, never skips), balanced waits within the budget.
+	// Smooth still waits like balanced for small and cube map targets: games render lighting probes, environment
+	// maps and portraits into those once (skipping that left the tops of Mario Kart 8's character select heads
+	// black for good, as the probe was never drawn again).
+	// One pipeline gets at most 4 s of the budget over all its draws, a compile that takes minutes must not keep stalling
+	auto timeout = std::min(std::chrono::milliseconds(2000) - m_waitedInWindow, std::chrono::milliseconds(4000) - info->waited);
+	timeout = std::max(std::chrono::milliseconds(0), timeout);
+	const int waitMode = GetConfig().pipeline_wait.GetValue();
+	const bool canSubstitute = waitMode == 0 && !IsLikelyOneOffTarget(fbo);
+	if (canSubstitute)
+		timeout = std::chrono::milliseconds(0);
+	else if (waitMode == 2 || IsMustWaitTarget(fbo))
+		timeout = std::chrono::hours(1);
+	// draws counted by an occlusion query wait outside the budget too (10 s per pipeline), a skipped one reads as hidden
+	if (LatteQuery_IsOcclusionQueryActive())
+		timeout = std::max(timeout, std::chrono::milliseconds(10000) - info->waited);
+	const bool ready = m_compileQueue->WaitForReady(info, timeout);
+	const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now);
+	m_waitedInWindow += waited;
+	info->waited += waited;
+	if (ready)
+		return info;
+	if (firstDraw)
+		g_compiling_pipelines_async++;
+	// Smooth: draw with a near-identical ready pipeline instead of skipping the draw (less pop-in)
+	D3D12PipelineInfo* substitute = canSubstitute ? FindSubstitute(info->substituteKey, firstDraw) : nullptr;
+	// 8 per 10 s, not just the first ones: loading uses those up and the pass to find runs when the player acts
+	static uint32 s_missLogs = 0, s_missLogsInWindow = 0;
+	static std::chrono::steady_clock::time_point s_missWindowStart{};
+	if (now - s_missWindowStart >= std::chrono::seconds(10))
+	{
+		s_missWindowStart = now;
+		s_missLogsInWindow = 0;
+	}
+	if (firstDraw && s_missLogsInWindow < 8 && s_missLogs < 2000)
+	{
+		s_missLogsInWindow++;
+		s_missLogs++;
+		uint32 targets = 0;
+		if (fbo)
+			for (auto& color : fbo->colorBuffer)
+				targets += color.texture ? 1 : 0;
+		cemuLog_log(LogType::Force, "D3D12: pipeline not ready ({}): vs {:016x} ps {:016x} target {}x{} {} colour buffer(s), draw {}", info->recordedBefore ? "recorded" : "new",
+			vsHash, psHash, fbo ? fbo->m_size.x : 0, fbo ? fbo->m_size.y : 0, targets, substitute ? "substituted" : "skipped");
+	}
+	return substitute ? substitute : info;
+}
+
 D3D12PipelineInfo* D3D12PipelineCache::GetOrCreate(const LatteFetchShader* fetchShader, LatteDecompilerShader* vertexShader, LatteDecompilerShader* geometryShader, LatteDecompilerShader* pixelShader,
 	CachedFBOD3D12* fbo, const LatteContextRegister& lcr, Renderer::INDEX_TYPE indexType)
 {
 	const uint64 hash = CalculateHash(fetchShader, vertexShader, geometryShader, pixelShader, fbo, lcr, indexType);
 	auto it = m_pipelines.find(hash);
 	if (it != m_pipelines.end())
-		return it->second.get();
+	{
+		D3D12PipelineInfo* info = it->second.get();
+		if (info->isReady.load(std::memory_order_acquire))
+			return info;
+		// still being created: the draws after the first one follow the same rules, otherwise an object would show up for
+		// one frame and disappear until the driver is done, and ink or occlusion query draws would be lost
+		return WaitOrSubstitute(info, fbo, vertexShader ? vertexShader->baseHash : 0, pixelShader ? pixelShader->baseHash : 0, false);
+	}
 
 	const bool async = GetConfig().async_compile.GetValue();
 	// Smooth: the game's shaders are compiled on the shader threads as soon as they're created. Compiling one on the
@@ -1681,7 +1752,7 @@ D3D12PipelineInfo* D3D12PipelineCache::GetOrCreate(const LatteFetchShader* fetch
 	job->diskCache = m_diskCache;
 	D3D12PipelineInfo* result = job->info.get();
 	m_pipelines.emplace(hash, job->info);
-	const uint64 substituteKey = _SubstituteKey(fetchShader, vertexShader, geometryShader, pixelShader, fbo, lcr, indexType);
+	const uint64 substituteKey = result->substituteKey = _SubstituteKey(fetchShader, vertexShader, geometryShader, pixelShader, fbo, lcr, indexType);
 	{
 		auto& candidates = m_substitutes[substituteKey];
 		if (candidates.size() < 4)
@@ -1709,66 +1780,11 @@ D3D12PipelineInfo* D3D12PipelineCache::GetOrCreate(const LatteFetchShader* fetch
 	job->countAsNew = true;
 	if (async)
 	{
-		// Skipping draws is only a last resort: games render some things only once, and a skipped draw can leave them
-		// black for good (Mario Kart 8's race scene stayed black when draws were skipped right away). Wait like a synchronous compile would, but give up on the driver
-		// after a while so a pathological compile (minutes on Intel) can't freeze the game.
-		// The waits share a budget of 2 s per 4 s: the Xbox's driver takes ~2.5 s per pipeline, and with many new ones
-		// (a graphic pack, a game update) each draw waiting 2 s froze the game for minutes
+		result->recordedBefore = recordedBefore;
 		m_compileQueue->Push(std::move(job), true);
-		const auto now = std::chrono::steady_clock::now();
-		if (now - m_waitWindowStart >= std::chrono::seconds(4))
-		{
-			m_waitWindowStart = now;
-			m_waitedInWindow = std::chrono::milliseconds(0);
-		}
-		// Settings → "New shaders": smooth doesn't wait for draws to the screen sized targets the game redraws every frame
-		// (they pop in), accurate always waits (stutters, never skips), balanced waits within the budget.
-		// Smooth still waits like balanced for small and cube map targets: games render lighting probes, environment
-		// maps and portraits into those once (skipping that left the tops of Mario Kart 8's character select heads
-		// black for good, as the probe was never drawn again)
-		auto timeout = std::max(std::chrono::milliseconds(0), std::chrono::milliseconds(2000) - m_waitedInWindow);
-		const int waitMode = GetConfig().pipeline_wait.GetValue();
-		if (waitMode == 0 && !IsLikelyOneOffTarget(fbo))
-			timeout = std::chrono::milliseconds(0);
-		else if (waitMode == 2 || IsMustWaitTarget(fbo))
-			timeout = std::chrono::hours(1);
-		// draws counted by an occlusion query wait outside the budget too, a skipped one reads as hidden
-		if (LatteQuery_IsOcclusionQueryActive())
-			timeout = std::max(timeout, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(10)));
-		const bool ready = m_compileQueue->WaitForReady(result, timeout);
-		m_waitedInWindow += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - now);
-		if (!ready)
-		{
-			g_compiling_pipelines_async++;
-			// Smooth: draw with a near-identical ready pipeline instead of skipping the draw (less pop-in)
-			D3D12PipelineInfo* substitute = nullptr;
-			if (waitMode == 0 && !IsLikelyOneOffTarget(fbo))
-				substitute = FindSubstitute(substituteKey);
-			// 8 per 10 s, not just the first ones: loading uses those up and the pass to find runs when the player acts
-			static uint32 s_missLogs = 0, s_missLogsInWindow = 0;
-			static std::chrono::steady_clock::time_point s_missWindowStart{};
-			if (now - s_missWindowStart >= std::chrono::seconds(10))
-			{
-				s_missWindowStart = now;
-				s_missLogsInWindow = 0;
-			}
-			if (s_missLogsInWindow < 8 && s_missLogs < 2000)
-			{
-				s_missLogsInWindow++;
-				s_missLogs++;
-				uint32 targets = 0;
-				if (fbo)
-					for (auto& color : fbo->colorBuffer)
-						targets += color.texture ? 1 : 0;
-				cemuLog_log(LogType::Force, "D3D12: pipeline not ready ({}): vs {:016x} ps {:016x} target {}x{} {} colour buffer(s), draw {}", recordedBefore ? "recorded" : "new",
-					vertexShader ? vertexShader->baseHash : 0, pixelShader ? pixelShader->baseHash : 0, fbo ? fbo->m_size.x : 0, fbo ? fbo->m_size.y : 0, targets, substitute ? "substituted" : "skipped");
-			}
-			if (substitute)
-				return substitute;
-		}
+		return WaitOrSubstitute(result, fbo, vertexShader ? vertexShader->baseHash : 0, pixelShader ? pixelShader->baseHash : 0, true);
 	}
-	else
-		job->Run();
+	job->Run();
 	return result;
 }
 
